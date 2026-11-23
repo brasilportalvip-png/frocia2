@@ -14,7 +14,6 @@ import {
   Sliders,
   Loader2
 } from 'lucide-react';
-import { AuditLog } from '../types';
 import { PromptRegistryModal } from './PromptRegistryModal';
 import { EvaluationsModal } from './EvaluationsModal';
 import { ExecutionTracesModal } from './ExecutionTracesModal';
@@ -22,6 +21,7 @@ import { FeatureFlagsPanel } from './FeatureFlagsPanel';
 import { DisasterRecoveryModal } from './DisasterRecoveryModal';
 import { OperationalObservabilityModal } from './OperationalObservabilityModal';
 import { SelfEvolutionDashboard } from './self-evolution/SelfEvolutionDashboard';
+import { SecurityIncidentsPanel } from './SecurityIncidentsPanel';
 import { apiClient } from '../services/apiClient';
 import { useSiteCommand } from '../services/siteCommandBus';
 
@@ -233,7 +233,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = () => {
     };
   }, [activeTab]);
 
-  const auditLogs: AuditLog[] = [];
 
   const handleGrantSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -547,23 +546,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = () => {
         )}
 
         {/* Tab 4: Audit Logs */}
-        {activeTab === 'audit' && (
-          <div className="p-6 rounded-[32px] glass-panel border border-white/15 space-y-4">
-            <h3 className="text-lg font-bold">Logs de Auditoria & Eventos de Segurança</h3>
-
-            <div className="space-y-2">
-              {auditLogs.map((log) => (
-                <div key={log.id} className="p-4 rounded-2xl bg-white/5 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between text-xs gap-2 font-mono">
-                  <div>
-                    <span className="text-pink-300 font-bold mr-2">[{log.timestamp}]</span>
-                    <span className="text-white font-semibold">{log.actor}</span>: {log.action} ({log.target})
-                  </div>
-                  <span className="text-white/40 text-[10px]">IP: {log.ip}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        {activeTab === 'audit' && <SecurityIncidentsPanel />}
 
         {/* Tab 5: Self Evolution */}
         {activeTab === 'selfEvolution' && (

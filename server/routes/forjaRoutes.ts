@@ -22,6 +22,7 @@ import { IMAGE_LOCK_PATH, parseSiteManifest, SYSTEM_FILES } from '../forja/siteK
 import { env } from '../config/env.js';
 import { configuredGeminiFailoverChain } from '../ai/geminiFailoverService.js';
 import { CreditWalletService, InsufficientCreditsError } from '../services/creditWalletService.js';
+import { FeatureFlagDisabledError, FeatureFlagService } from '../services/featureFlagService.js';
 import {
   buildCompileRepairContents,
   buildUserContents,
@@ -121,6 +122,18 @@ forjaRouter.post('/build/stream', requireAuth, async (req: AuthenticatedRequest,
   const buildMode: BuildMode = req.body?.buildMode === 'quick' ? 'quick' : 'full';
   const designPreset: DesignPreset = PRESETS.includes(req.body?.designPreset) ? req.body.designPreset : 'auto';
   const isNew = Object.keys(currentFiles).length === 0;
+
+  // O interruptor de emergência da IA (painel admin) também para o criador de sites.
+  // Sem banco configurado (ambiente local) não há interruptor a consultar: segue como antes.
+  if (db()) {
+    try {
+      await FeatureFlagService.assertEnabled('ai_chat');
+    } catch (flagError) {
+      return flagError instanceof FeatureFlagDisabledError
+        ? sendError(res, 503, 'feature_temporarily_disabled', 'O criador de sites está temporariamente desativado pelo administrador. Nenhum crédito foi cobrado.')
+        : sendError(res, 503, 'feature_flag_check_failed', 'Não foi possível validar a disponibilidade do criador de sites agora. Nenhum crédito foi cobrado.');
+    }
+  }
 
   // Créditos: reserva antes; só cobra se o site sair compilado. Se falhar, devolve.
   const cost = forjaCreditCost(isNew);
