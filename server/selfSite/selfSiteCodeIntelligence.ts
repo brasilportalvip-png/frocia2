@@ -28,6 +28,16 @@ function repoCoordinates() {
   };
 }
 
+/**
+ * Valor de um Promise.allSettled, ou o motivo da falha. Função comum (e não `<T>() =>`):
+ * o validador da Vercel compila .ts com JSX ligado, e lá `<T>` viraria uma tag.
+ */
+function settledValue<T>(result: PromiseSettledResult<T>): T | { unavailable: string } {
+  if (result.status === 'fulfilled') return result.value;
+  const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
+  return { unavailable: RedactionService.redactSensitiveData(reason).slice(0, 300) };
+}
+
 let cachedIndex: CodeIndex | null = null;
 let loading: { sha: string; promise: Promise<CodeIndex> } | null = null;
 let lastVerificationAt = 0;
@@ -97,9 +107,7 @@ export const SelfSiteCodeIntelligence = {
       getOperationalTelemetryService().listAlerts({ durationMinutes: 24 * 60, limit: 10 }),
       getSecurityEventService().listIncidents(30),
     ]);
-    const value = <T>(result: PromiseSettledResult<T>) => (result.status === 'fulfilled'
-      ? result.value
-      : { unavailable: RedactionService.redactSensitiveData(result.reason instanceof Error ? result.reason.message : String(result.reason)).slice(0, 300) });
+    const value = settledValue;
     const deployedValue = value(deployed) as { sha?: string; source?: string };
     const mainValue = value(mainHead);
     return {
