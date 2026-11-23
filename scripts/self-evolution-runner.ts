@@ -153,6 +153,7 @@ async function main(): Promise<void> {
     if (candidateId) console.log('[self-evolution-runner] Retomando tarefa apos falha do worker:', candidateId);
   }
 
+  let discoveredMore = false;
   if (!candidateId) {
     if (requestedId) {
       await recordOutcome({ candidateId: requestedId, status: 'requested_task_blocked', message: 'A tarefa solicitada não está elegível para retomada ou atingiu o limite. Nenhuma outra tarefa foi executada.', blockedPreviews: previewRecovery?.blocked || [] }, true);
@@ -169,12 +170,15 @@ async function main(): Promise<void> {
         message: 'A auditoria encontrou falhas, mas nenhuma tarefa pôde iniciar. Consulte blockedCandidates para ver o identificador, estado e motivo exatos.', blockedCandidates: siteAudit.blockedCandidates || [] }, true);
       return;
     }
-    const discovery = await OperationalAutoDiscoveryService.discoverOne();
+    // Rodada completa: registra TODOS os erros de codigo do site como tarefas;
+    // a primeira e executada agora e as demais seguem nas retomadas.
+    const discovery = await OperationalAutoDiscoveryService.discoverAll(new Date(), 10);
 
     console.log('[self-evolution-runner] Descoberta:', discovery);
 
-    if (discovery.status === 'created' && discovery.candidateId) {
-      candidateId = discovery.candidateId;
+    if (discovery.createdCandidateIds.length > 0) {
+      candidateId = discovery.createdCandidateIds[0];
+      discoveredMore = discovery.createdCandidateIds.length > 1;
     } else {
       const innovation = await InnovationDiscoveryService.discoverOne();
       console.log('[self-evolution-runner] Inovacao:', innovation.agentId, innovation.status);
@@ -225,7 +229,8 @@ async function main(): Promise<void> {
     message: result.message,
   });
 
-  const moreCandidates = snapshot.docs.some(doc => doc.id !== candidateId && RESUMABLE_STATES.has(String(doc.data().state)));
+  const moreCandidates = snapshot.docs.some(doc => doc.id !== candidateId && RESUMABLE_STATES.has(String(doc.data().state))) ||
+    discoveredMore;
   await recordOutcome({ candidateId, siteAudit, state: result.state, message: result.message },
     Boolean(siteAudit.requiresResume) || moreCandidates || RESUMABLE_STATES.has(result.state) || ['tests_failed', 'preview_failed'].includes(result.state) || (result.state === 'no_change' && (siteAudit.findings || 0) > 0));
 

@@ -26,6 +26,9 @@ import {
 } from '../selfEvolution/selfEvolutionTypes.js';
 import { SpecialistCommitteeExecutionService } from '../selfEvolution/specialistCommitteeExecutionService.js';
 import { CandidateQueueService, CandidateQueueError } from '../selfEvolution/candidateQueueService.js';
+import { SiteNoticeService } from '../selfEvolution/siteNoticeService.js';
+import { SiteWideSweepService } from '../selfEvolution/siteWideSweepService.js';
+import { OperationalAutoDiscoveryService } from '../selfEvolution/operationalAutoDiscoveryService.js';
 import {
   CAPABILITY_CATEGORIES,
   ContinuousCapabilityEvaluationService,
@@ -75,6 +78,49 @@ selfEvolutionRouter.post('/control/enabled', requireAuth, requireAdmin, async (r
     const receipt = await SelfSiteOwnerService.setEnabled(req.user!.uid, req.body.enabled, 'Comando autenticado do administrador.');
     return res.status(receipt.status === 'blocked' ? 503 : 200).json(receipt);
   } catch { return res.status(503).json({ error: 'Nao foi possivel confirmar o controle global.' }); }
+});
+
+// Avisos da varredura completa (causas externas, tarefas agendadas, CI e deploy).
+selfEvolutionRouter.get('/notices', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const status = req.query.status === 'all' ? 'all' : 'open';
+    return res.json({ notices: await SiteNoticeService.list(status, 50) });
+  } catch { return res.status(503).json({ error: 'Nao foi possivel consultar os avisos.' }); }
+});
+
+selfEvolutionRouter.post('/notices/:id/resolve', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const resolved = await SiteNoticeService.resolve(String(req.params.id || ''), req.user!.uid);
+    return res.status(resolved ? 200 : 404).json({ resolved });
+  } catch { return res.status(503).json({ error: 'Nao foi possivel marcar o aviso como resolvido.' }); }
+});
+
+// Limites de deteccao (quantas falhas e qual taxa viram tarefa de correcao).
+selfEvolutionRouter.get('/discovery/config', requireAuth, requireAdmin, async (_req, res) => {
+  try {
+    return res.json({ thresholds: await OperationalAutoDiscoveryService.thresholds() });
+  } catch { return res.status(503).json({ error: 'Nao foi possivel ler os limites de deteccao.' }); }
+});
+
+selfEvolutionRouter.post('/discovery/config', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  if (!isFirebaseAdminConfigured()) return res.status(503).json({ error: 'Firestore indisponivel.' });
+  try {
+    const thresholds = await OperationalAutoDiscoveryService.saveThresholds(req.body, req.user!.uid);
+    await AuditService.logEvent({ actor: req.user!.uid, action: 'update_discovery_thresholds', resource: 'self_evolution_config/discovery',
+      riskLevel: 'R1', result: 'success', reason: JSON.stringify(thresholds) });
+    return res.json({ thresholds });
+  } catch { return res.status(503).json({ error: 'Nao foi possivel salvar os limites de deteccao.' }); }
+});
+
+// Varredura completa sob demanda (olha tudo; nao gera nem publica codigo nesta chamada).
+selfEvolutionRouter.post('/sweep/run', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  if (!isFirebaseAdminConfigured()) return res.status(503).json({ error: 'Firestore indisponivel.' });
+  try {
+    const result = await SiteWideSweepService.run(new Date(), 10);
+    await AuditService.logEvent({ actor: req.user!.uid, action: 'manual_site_wide_sweep', resource: 'site',
+      riskLevel: 'R1', result: 'success' });
+    return res.json(result);
+  } catch { return res.status(503).json({ error: 'Nao foi possivel concluir a varredura completa.' }); }
 });
 
 // Middleware: inject correlation ID

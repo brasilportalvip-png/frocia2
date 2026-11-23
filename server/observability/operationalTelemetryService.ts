@@ -27,6 +27,8 @@ export interface OperationalEventInput {
   projectId?: string | null;
   durationMs?: number | null;
   errorCode?: string | null;
+  /** Codigo da causa classificada (ex.: billing_disabled); nunca a mensagem. */
+  failureCause?: string | null;
   inputTokens?: number | null;
   outputTokens?: number | null;
   cachedTokens?: number | null;
@@ -388,6 +390,7 @@ export class OperationalTelemetryService {
       projectId: safeDimension(input.projectId),
       durationMs: nullableNumber(input.durationMs, 0, 86_400_000),
       errorCode: safeDimension(input.errorCode),
+      failureCause: safeDimension(input.failureCause, 60),
       inputTokens: nullableNumber(input.inputTokens),
       outputTokens: nullableNumber(input.outputTokens),
       cachedTokens: nullableNumber(input.cachedTokens),
