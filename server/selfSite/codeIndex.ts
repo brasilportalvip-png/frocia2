@@ -570,6 +570,21 @@ const CODE_QUESTION = /\b(?:codigo|arquivo|arquivos|funcao|funcoes|metodo|classe
 /** Referência explícita ao próprio site (evita misturar o código da Froc em pedidos de outros projetos). */
 const SITE_ANCHOR = /\b(?:froc\w*|frocia2?|nosso site|meu site|este site|esse site|neste site|nesse site|deste site|desse site|da plataforma|nesta plataforma|no site|do site|o site|painel admin\w*|painel administrativo|no ar|em producao)\b/;
 
+const HEALTH_WORDS = /\b(?:erro|erros|falha\w*|bug|bugs|quebr\w*|problema\w*|travad\w*|trava\w*|lent\w*|fora do ar|no ar|funcionando|funciona|caiu|caido|instavel|alerta\w*|incidente\w*|status|saude|monitor\w*)\b/;
+const HEALTH_SCOPE = /\b(?:hoje|agora|ontem|ultim\w*|recente\w*|tem algum|teve algum|algum erro|algum problema|deu erro|esta tudo|ta tudo|tudo certo|tudo ok|tudo bem|chat|login|cadastro|pagamento\w*|pix|cartao|plataforma|sistema|servidor|api|deploy|producao)\b/;
+
+/**
+ * O administrador está perguntando se o site tem erro, se está no ar, se algo quebrou?
+ * Ex.: "tem algum erro no site hoje", "está tudo funcionando?", "o login caiu?".
+ * Código colado (```) é pergunta sobre aquele código, não sobre a saúde do site.
+ */
+export function looksLikeSiteHealthQuestion(prompt: string): boolean {
+  if (/```/.test(prompt)) return false;
+  const normalized = normalizeText(prompt);
+  if (!HEALTH_WORDS.test(normalized)) return false;
+  return SITE_ANCHOR.test(normalized) || HEALTH_SCOPE.test(normalized);
+}
+
 /** O administrador está perguntando sobre o código/funcionamento do próprio site? */
 export function looksLikeSiteCodeQuestion(prompt: string, index?: CodeIndex | null): boolean {
   const normalized = normalizeText(prompt);
