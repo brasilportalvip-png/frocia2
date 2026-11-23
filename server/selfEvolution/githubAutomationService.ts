@@ -428,6 +428,52 @@ export class GithubAutomationService {
     );
   }
 
+  /** Últimas execuções de um workflow (ex.: ci.yml) numa branch. Só leitura. */
+  static async latestWorkflowRuns(workflowFile: string, branch = 'main', limit = 3): Promise<Array<{
+    id: number; name: string; status: string; conclusion: string | null; headSha: string;
+    event: string; createdAt: string; url: string;
+  }>> {
+    if (!/^[A-Za-z0-9._-]{1,100}\.ya?ml$/.test(workflowFile) || !/^[A-Za-z0-9._/-]{1,200}$/.test(branch)) {
+      throw new Error('Workflow ou branch invalidos.');
+    }
+    const owner = (process.env.GITHUB_OWNER || 'brasilportalvip-png').trim();
+    const repo = (process.env.GITHUB_REPO || 'frocia2').trim();
+    const token = await this.resolveAccessToken(owner, repo);
+    const response = await this.githubFetch(
+      `${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?branch=${encodeURIComponent(branch)}&per_page=${Math.min(10, Math.max(1, limit))}`,
+      { headers: this.getHeaders(token) },
+      15_000
+    );
+    if (!response.ok) throw new Error(`GitHub recusou a consulta do workflow (HTTP ${response.status}).`);
+    const data = await response.json() as { workflow_runs?: Array<Record<string, unknown>> };
+    return (data.workflow_runs || []).slice(0, limit).map((run) => ({
+      id: Number(run.id), name: String(run.name || workflowFile), status: String(run.status || ''),
+      conclusion: run.conclusion ? String(run.conclusion) : null, headSha: String(run.head_sha || ''),
+      event: String(run.event || ''), createdAt: String(run.created_at || ''), url: String(run.html_url || ''),
+    }));
+  }
+
+  /** Dispara um workflow com workflow_dispatch (ex.: rodar o CI da main a pedido do administrador). */
+  static async dispatchWorkflow(workflowFile: string, ref = 'main'): Promise<{ success: boolean; message: string }> {
+    if (!/^[A-Za-z0-9._-]{1,100}\.ya?ml$/.test(workflowFile) || !/^[A-Za-z0-9._/-]{1,200}$/.test(ref)) {
+      return { success: false, message: 'Workflow ou branch invalidos.' };
+    }
+    const owner = (process.env.GITHUB_OWNER || 'brasilportalvip-png').trim();
+    const repo = (process.env.GITHUB_REPO || 'frocia2').trim();
+    try {
+      const token = await this.resolveAccessToken(owner, repo);
+      const response = await this.githubFetch(
+        `${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`,
+        { method: 'POST', headers: this.getHeaders(token, true), body: JSON.stringify({ ref }) },
+        15_000
+      );
+      if (response.status === 204) return { success: true, message: `Workflow ${workflowFile} disparado na branch ${ref}.` };
+      return { success: false, message: `GitHub recusou o disparo do workflow (HTTP ${response.status}). Confira a permissao Actions: write da credencial.` };
+    } catch (error) {
+      return { success: false, message: error instanceof Error ? error.message : 'Falha ao disparar o workflow.' };
+    }
+  }
+
   private static async resolveAccessToken(
     owner: string,
     repo: string
