@@ -276,6 +276,9 @@ const attemptedModels: string[] = [];
       plan.classification.requiresSearch ||
       route.reasonCode === 'mode_research_grounded';
 
+    // Contexto do próprio site (só admin), reaproveitado pelo verificador independente.
+    let selfSiteContext = '';
+
     try {
       // 4. Create Execution Trace
       executionId = await ExecutionTraceService.createTrace({
@@ -361,11 +364,13 @@ if (params.abortSignal?.aborted) {
         projectId,
         prompt: sanitizedPrompt,
       });
+      // Dados reais do próprio site (só admin): vão para o modelo e para o verificador independente.
+      selfSiteContext = await SelfSiteOwnerService.context({ role: params.trustedUserRole, userId, prompt: sanitizedPrompt,
+        recentMessages: [...conversationContext.recentMessages, ...(conversationContext.continuity?.activeTopic
+          ? [{ role: 'user', content: conversationContext.continuity.activeTopic.content }] : [])] });
        const assembled = await ContextBuilder.assemble({
         userId,
-        selfSiteContext: await SelfSiteOwnerService.context({ role: params.trustedUserRole, userId, prompt: sanitizedPrompt,
-          recentMessages: [...conversationContext.recentMessages, ...(conversationContext.continuity?.activeTopic
-            ? [{ role: 'user', content: conversationContext.continuity.activeTopic.content }] : [])] }),
+        selfSiteContext,
         tenantId,
         userDisplayName,
         mode: executionMode,
@@ -697,7 +702,7 @@ if (plan.classification.requiresIndependentVerification) {
     preVerificationEvidence.researchStatus,
   ragStatus:
     preVerificationEvidence.ragStatus,
-  projectContext: activeProjectContext,
+  projectContext: [selfSiteContext, activeProjectContext].filter(Boolean).join('\n\n') || undefined,
      citations: citations.map((citation) => ({
   title: citation.title,
   uri: citation.uri,

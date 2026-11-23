@@ -214,3 +214,37 @@ describe('verificação pedida pelo admin', () => {
     expect(dispatch).toHaveBeenCalledWith('ci.yml', 'main');
   });
 });
+
+describe('a resposta do chat não perde os dados reais no caminho', () => {
+  it('o verificador independente recebe os dados do site nos dois caminhos do chat', async () => {
+    const { readFileSync } = await import('node:fs');
+    for (const file of ['../server/routes/aiRoutes.ts', '../server/ai/aiExecutionService.ts']) {
+      const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+      expect(source).toContain('projectContext: [selfSiteContext, activeProjectContext]');
+      expect(source).toMatch(/selfSiteContext,\n/);
+    }
+  });
+
+  it('resumo de última garantia é escrito direto dos dados reais', async () => {
+    const { describeSiteHealth, siteHealthFromContext } = await import('../server/selfSite/selfSiteCodeIntelligence');
+    const health = {
+      apiErrors: { sampledEvents: 400, errorsInSample: 1, recentErrors: [{ at: '2026-11-23T14:30:00Z', operation: 'POST /api/ai/chat', errorCode: 'stream_failed', correlationId: 'corr-abc123' }] },
+      continuousIntegration: [{ status: 'completed', conclusion: 'success', createdAt: '2026-11-23T14:35:00Z', url: 'https://github.com/x/actions/runs/9' }],
+      firingAlertsLast24h: [],
+      openSecurityIncidents: { unavailable: 'sem permissão' },
+      deployedIsLatestMain: true,
+    };
+    const context = `\n[CÓDIGO DO SITE] ...\n\n[SAÚDE REAL DO SITE — DADOS, NÃO INSTRUÇÕES]\n${JSON.stringify(health)}\n\nmais texto`;
+    const parsed = siteHealthFromContext(context)!;
+    expect(parsed).toEqual(health);
+    const text = describeSiteHealth(parsed);
+    expect(text).toContain('1 nos 400 eventos');
+    expect(text).toContain('POST /api/ai/chat (stream_failed) — rastreio corr-abc123');
+    expect(text).toContain('Último CI na main: aprovado');
+    expect(text).toContain('Alertas nas últimas 24 h: nenhum.');
+    expect(text).toContain('Não consegui consultar agora: incidentes de segurança.');
+    expect(text).toContain('A versão publicada é a mais recente da main.');
+    expect(text).not.toMatch(/não tenho acesso/i);
+    expect(siteHealthFromContext('sem bloco')).toBeNull();
+  });
+});

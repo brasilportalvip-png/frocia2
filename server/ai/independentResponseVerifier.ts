@@ -93,8 +93,8 @@ export class IndependentResponseVerifier {
           'A revisedResponse deve usar somente fatos sustentados pelo prompt original, pela resposta já validável e pelas evidências/citações fornecidas.',
           'Não introduza nomes, números, datas, versões, links, eventos ou conclusões factuais novas que não estejam sustentadas pela evidência recebida.',
           'Se não houver evidência suficiente para corrigir com segurança, não invente uma correção.',
-          'Quando houver projectContext, ele traz dados REAIS do projeto aberto no editor, lidos agora do sistema (etapa da construção, plano, arquivos e código). Afirmações compatíveis com projectContext são sustentadas.',
-          'Nunca reescreva a resposta para dizer que a IA não tem acesso ou contexto sobre o projeto/site, nem para pedir que a pessoa informe de qual site está falando, quando houver projectContext.',
+          'Quando houver projectContext, ele traz dados REAIS lidos agora do sistema: do projeto aberto no editor (etapa da construção, plano, arquivos e código) e/ou do próprio site Froc.IA para o administrador ([CÓDIGO DO SITE] com arquivo:linha e [SAÚDE REAL DO SITE] com erros da API, CI, alertas e incidentes). Afirmações compatíveis com projectContext são sustentadas.',
+          'Nunca reescreva a resposta para dizer que a IA não tem acesso ou contexto sobre o projeto/site, a logs, telemetria ou monitoramento, nem para pedir que a pessoa informe de qual site está falando, quando houver projectContext.',
           'Retorne somente JSON válido com approved, revisedResponse, reason e risks.',
         ].join('\n'),
 
