@@ -103,7 +103,31 @@ export function formatSelfSiteControlReceipt(control: Record<string, unknown>, p
     paragraphs.push(`${requested ? 'Resultado desta tarefa' : 'Última execução global registrada'}${safe(runner.recordedAt) ? ` em ${safe(runner.recordedAt)}` : ''}: ${safe(runner.state) || safe(runner.status)}.${safe(runner.message) ? ` ${safe(runner.message)}` : ''}`);
   }
   if (staleOutcome && (taskOutcome.state || taskOutcome.status)) paragraphs.push(`Há um registro anterior desta tarefa: ${safe(taskOutcome.state) || safe(taskOutcome.status)}${safe(taskOutcome.recordedAt) ? ` em ${safe(taskOutcome.recordedAt)}` : ''}. Ele não confirma o resultado do disparo atual.`);
-  if (/^https:\/\/github\.com\/brasilportalvip-png\/frocia2\/actions\/runs\/\d+$/.test(safe(runner.runUrl))) paragraphs.push(`Execução desta tarefa: ${safe(runner.runUrl)}`);
+  // So e "desta tarefa" quando o resultado pertence ao pedido atual; senao e a ultima execucao global.
+  if (/^https:\/\/github\.com\/brasilportalvip-png\/frocia2\/actions\/runs\/\d+$/.test(safe(runner.runUrl))) {
+    paragraphs.push(requested
+      ? `Execução desta tarefa: ${safe(runner.runUrl)}`
+      : `Link da última execução global registrada${safe(runner.recordedAt) ? ` (${safe(runner.recordedAt)})` : ''} — não é necessariamente a do seu pedido mais recente: ${safe(runner.runUrl)}`);
+  }
+  const live = object(control.liveRunner);
+  const liveRuns = Array.isArray(live.runs) ? live.runs.map(object) : [];
+  if (live.status === 'checked' && liveRuns.length) {
+    const label = (run: Record<string, unknown>) => {
+      const status = safe(run.status);
+      if (status === 'queued' || status === 'waiting' || status === 'pending' || status === 'requested') return 'na fila';
+      if (status === 'in_progress') return 'EM ANDAMENTO agora';
+      const conclusion = safe(run.conclusion);
+      return conclusion === 'success' ? 'concluída com sucesso' : conclusion === 'cancelled' ? 'cancelada' : conclusion === 'skipped' ? 'pulada' : conclusion ? `terminou com falha (${conclusion})` : status || 'estado desconhecido';
+    };
+    const origin = (event: string) => event === 'workflow_dispatch' ? 'pedido manual/chat' : event === 'schedule' ? 'agendada' : event === 'workflow_run' ? 'após CI' : event || 'origem não informada';
+    const lines = liveRuns.slice(0, 3).map((run) => {
+      const url = /^https:\/\/github\.com\/brasilportalvip-png\/frocia2\/actions\/runs\/\d+$/.test(safe(run.url)) ? ` — ${safe(run.url)}` : '';
+      return `- ${label(run)} · iniciada em ${safe(run.createdAt) || 'horário não informado'} · ${origin(safe(run.event))}${url}`;
+    });
+    paragraphs.push(`Estado AO VIVO do motor de autoevolução no GitHub (consultado ${safe(live.checkedAt) || 'agora'}), execuções mais recentes:\n${lines.join('\n')}`);
+  } else if (live.status === 'unavailable') {
+    paragraphs.push('Não consegui consultar agora o estado ao vivo do motor no GitHub; confira em https://github.com/brasilportalvip-png/frocia2/actions/workflows/self-evolution-runner.yml');
+  }
   if (requested && !runner.state && !runner.status) paragraphs.push('Esta tarefa ainda não tem resultado correlacionado; erros de outra tarefa não foram associados a este pedido.');
   if (action.status === 'requested' || action.status === 'queued') paragraphs.push('Este pedido aguarda as etapas de teste, revisao e verificacao da publicacao.');
   return paragraphs.join('\n\n');
