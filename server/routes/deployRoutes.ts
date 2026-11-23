@@ -3,6 +3,7 @@ import { Router, Response } from 'express';
 import { FieldValue } from 'firebase-admin/firestore';
 import { z } from 'zod';
 import { requireAuth } from '../middlewares/requireAuth.js';
+import { requireAdmin } from '../middlewares/requireAdmin.js';
 import { createRateLimiter } from '../middlewares/rateLimiter.js';
 import {
   adminDb,
@@ -134,6 +135,8 @@ function sendProviderError(
 deployRouter.post(
   '/github',
   requireAuth,
+  // Usa as chaves do próprio servidor (GITHUB_TOKEN / VERCEL_TOKEN): só o administrador.
+  requireAdmin,
   deploymentLimiter,
   async (req: AuthenticatedRequest, res) => {
     const parsed = githubPublishSchema.safeParse(
@@ -296,6 +299,8 @@ deployRouter.post(
 deployRouter.post(
   '/vercel',
   requireAuth,
+  // Usa as chaves do próprio servidor (GITHUB_TOKEN / VERCEL_TOKEN): só o administrador.
+  requireAdmin,
   deploymentLimiter,
   async (req: AuthenticatedRequest, res) => {
     const parsed = vercelDeploymentSchema.safeParse(
@@ -495,6 +500,8 @@ deployRouter.post(
 deployRouter.get(
   '/vercel/:deploymentId/status',
   requireAuth,
+  // Usa as chaves do próprio servidor (GITHUB_TOKEN / VERCEL_TOKEN): só o administrador.
+  requireAdmin,
   deploymentLimiter,
   async (req: AuthenticatedRequest, res) => {
     const parsedQuery =
@@ -640,6 +647,8 @@ deployRouter.get(
 deployRouter.post(
   '/rollback',
   requireAuth,
+  // Usa as chaves do próprio servidor (GITHUB_TOKEN / VERCEL_TOKEN): só o administrador.
+  requireAdmin,
   deploymentLimiter,
   async (req: AuthenticatedRequest, res) => {
     const parsed = rollbackSchema.safeParse(req.body);

@@ -17,9 +17,17 @@ service cloud.firestore {
     // Users Collection
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdmin();
+      // O site grava o perfil pelo servidor (Admin SDK, que ignora estas regras).
+      // Pelo navegador, só um perfil inicial sem saldo e sem campos financeiros.
       allow create: if isOwner(userId)
         && request.resource.data.role == 'user'
         && !request.resource.data.keys().hasAny(['tenantId', 'companyId', 'organizationId'])
+        && request.resource.data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'name', 'avatarUrl', 'role', 'plan',
+          'createdAt', 'updatedAt',
+          'creditsRemaining', 'creditsAvailable', 'creditsReserved',
+          'creditsPurchased', 'creditsConsumed', 'creditsRefunded'
+        ])
         && (!('plan' in request.resource.data) || request.resource.data.plan == 'Teste' || request.resource.data.plan == 'Gratuito')
         && (!('creditsRemaining' in request.resource.data) || request.resource.data.creditsRemaining == 0)
         && (!('creditsAvailable' in request.resource.data) || request.resource.data.creditsAvailable == 0)
@@ -27,12 +35,18 @@ service cloud.firestore {
         && (!('creditsPurchased' in request.resource.data) || request.resource.data.creditsPurchased == 0)
         && (!('creditsConsumed' in request.resource.data) || request.resource.data.creditsConsumed == 0)
         && (!('creditsRefunded' in request.resource.data) || request.resource.data.creditsRefunded == 0);
+      // Pelo navegador o usuário só muda nome e foto. Bloqueio de estorno
+      // (walletRestricted/creditDebt), saldo, papel e plano são exclusivos do servidor.
       allow update: if isOwner(userId)
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'email', 'uid', 'role', 'plan',
+          'email', 'uid', 'role', 'plan', 'planId',
           'tenantId', 'companyId', 'organizationId',
           'creditsAvailable', 'creditsRemaining', 'creditsReserved',
-          'creditsPurchased', 'creditsConsumed', 'creditsRefunded'
+          'creditsPurchased', 'creditsConsumed', 'creditsRefunded',
+          'creditDebt', 'walletRestricted', 'walletRestrictionReason', 'welcomeCredited'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName', 'name', 'avatarUrl', 'updatedAt'
         ]);
       allow delete: if isAdmin();
     }
@@ -69,17 +83,15 @@ service cloud.firestore {
     // Conversations Collection
     match /conversations/{convId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-      allow update: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin()) && request.resource.data.userId == resource.data.userId;
-      allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      // Gravação só pela API (limites de tamanho, dono da conversa e memória).
+      allow write: if false;
     }
 
     // Messages Collection
     match /messages/{msgId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-      allow update: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin()) && request.resource.data.userId == resource.data.userId;
-      allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      // Gravação só pela API (limites de tamanho, dono da conversa e memória).
+      allow write: if false;
     }
 
     // User Memories Collection
@@ -132,28 +144,22 @@ match /conversation_memory_segments/{segmentId} {
     // Knowledge Bases Collection
     match /knowledge_bases/{kbId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-      allow update: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin())
-        && request.resource.data.userId == resource.data.userId;
-      allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      // Gravação só pela API (limites de documentos, indexação e cotas).
+      allow write: if false;
     }
 
     // Knowledge Documents Collection
     match /knowledge_documents/{docId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-      allow update: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin())
-        && request.resource.data.userId == resource.data.userId;
-      allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      // Gravação só pela API (limites de documentos, indexação e cotas).
+      allow write: if false;
     }
 
     // Knowledge Chunks Collection
     match /knowledge_chunks/{chunkId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-      allow update: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin())
-        && request.resource.data.userId == resource.data.userId;
-      allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      // Gravação só pela API (limites de documentos, indexação e cotas).
+      allow write: if false;
     }
 
     // AI Executions Collection (Backend writes, Owner/Admin read)
@@ -177,25 +183,14 @@ match /conversation_memory_segments/{segmentId} {
 
     // Projects Collection
     match /projects/{projectId} {
-  allow create: if isAuthenticated() && !request.resource.data.keys().hasAny(['professionalBuildId','productionUrl']) && (
-    request.resource.data.userId == request.auth.uid ||
-    isAdmin()
-  );
-
-  allow read, delete: if isAuthenticated() && (
-    resource.data.userId == request.auth.uid ||
-    isAdmin()
-  );
-
-  allow update: if isAuthenticated() && (
-    isAdmin() ||
-    (
-      resource.data.userId == request.auth.uid &&
-      request.resource.data.userId == request.auth.uid &&
-      !request.resource.data.diff(resource.data).affectedKeys().hasAny(['professionalBuildId','productionUrl','tenantId'])
-    )
-  );
-}
+      // Projetos são criados e alterados somente pela API (dono conferido no servidor).
+      // Antes, o navegador podia gravar campos como githubRepositoryFullName direto no banco.
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false;
+    }
 
     // Project deployment evidence (Backend writes, Owner/Admin reads)
     match /project_deployments/{deploymentId} {

@@ -19,14 +19,28 @@ expect(rules).toContain('function isAuthenticated()');
 expect(rules).toContain('function isOwner(userId)');
 expect(rules).toContain('function isAdmin()');
 
-// Projects must be created and updated only for the authenticated owner
+// Projects: o dono lê; criar e alterar só pela API (o servidor confere o dono).
 expect(rules).toContain('match /projects/{projectId}');
-expect(rules).toContain(
-  'request.resource.data.userId == request.auth.uid'
-);
-expect(rules).toContain(
-  'resource.data.userId == request.auth.uid'
-);
+const projectsBlock = rules.slice(rules.indexOf('match /projects/{projectId}'), rules.indexOf('// Project deployment evidence'));
+expect(projectsBlock).toContain('resource.data.userId == request.auth.uid');
+expect(projectsBlock).toContain('allow write: if false;');
+expect(projectsBlock).not.toContain('allow create');
+expect(projectsBlock).not.toContain('allow update');
+
+// Conversas, mensagens e base de conhecimento: o navegador só lê.
+for (const collection of ['conversations/{convId}', 'messages/{msgId}', 'knowledge_bases/{kbId}', 'knowledge_documents/{docId}', 'knowledge_chunks/{chunkId}']) {
+  const start = rules.indexOf(`match /${collection}`);
+  expect(start).toBeGreaterThan(-1);
+  const block = rules.slice(start, rules.indexOf('\n    }', start));
+  expect(block).toContain('allow write: if false;');
+  expect(block).not.toMatch(/allow (create|update|delete)/);
+}
+
+// Perfil: o usuário só muda nome e foto; bloqueio de estorno é exclusivo do servidor.
+const usersBlock = rules.slice(rules.indexOf('match /users/{userId}'), rules.indexOf('// Payments Collection'));
+expect(usersBlock).toContain("affectedKeys().hasOnly([\n          'displayName', 'name', 'avatarUrl', 'updatedAt'\n        ])");
+expect(usersBlock).toContain("'creditDebt', 'walletRestricted', 'walletRestrictionReason', 'welcomeCredited'");
+expect(usersBlock).toContain('request.resource.data.keys().hasOnly([');
 expect(rules).not.toContain('resource == null');
 expect(rules).toContain("'tenantId', 'companyId', 'organizationId'");
 
