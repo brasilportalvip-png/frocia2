@@ -7,6 +7,7 @@ import { adminDb, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
 import { DurableExecutionService } from '../ai/durableExecutionService.js';
 import { AutomaticBackupService } from '../services/automaticBackupService.js';
 import { MigrationService } from '../migrations/migrationService.js';
+import { noteFailureCause } from '../selfEvolution/failureCauseClassifier.js';
 
 export const internalRouter = Router();
 
@@ -91,10 +92,13 @@ internalRouter.get('/backups/run', requireCronSecret, async (req: AuthenticatedR
     });
   } catch (error) {
     console.error('Falha no backup automático criptografado:', error);
+    const cause = noteFailureCause(res, error);
     return res.status(500).json({
       error: {
         code: 'automatic_backup_failed',
         message: 'O backup automático não foi concluído ou verificado.',
+        cause: cause.code,
+        causeTitle: cause.title,
         correlationId: req.correlationId,
       },
     });
@@ -118,6 +122,7 @@ internalRouter.get('/migrations/status', requireCronSecret, async (req: Authenti
     });
   } catch (error) {
     console.error('Falha ao consultar migrations:', error);
+    noteFailureCause(res, error);
     return res.status(500).json({
       error: {
         code: 'migration_status_failed',
@@ -147,6 +152,7 @@ internalRouter.post('/migrations/apply', requireCronSecret, async (req: Authenti
     });
   } catch (error) {
     console.error('Falha ao aplicar migrations:', error);
+    noteFailureCause(res, error);
     return res.status(409).json({
       error: {
         code: 'migration_apply_failed',
@@ -212,6 +218,7 @@ const expireReservationsHandler = async (req: AuthenticatedRequest, res: any) =>
     });
   } catch (err: any) {
     console.error('Erro ao expirar reservas internas:', err);
+    noteFailureCause(res, err);
     return res.status(500).json({
       error: {
         code: 'expiration_cron_failed',
@@ -267,6 +274,8 @@ internalRouter.post('/payments/reconcile', requireCronSecret, async (req: Authen
       correlationId: req.correlationId,
     });
   } catch (err: any) {
+    console.error('Erro na reconciliação de pagamentos:', err);
+    noteFailureCause(res, err);
     return res.status(500).json({
       error: {
         code: 'reconciliation_cron_failed',
@@ -314,6 +323,7 @@ internalRouter.post('/executions/reconcile', requireCronSecret, async (req: Auth
     });
   } catch (error) {
     console.error('Erro na reconciliação de execuções duráveis:', error);
+    noteFailureCause(res, error);
     return res.status(500).json({
       error: {
         code: 'durable_execution_reconciliation_failed',

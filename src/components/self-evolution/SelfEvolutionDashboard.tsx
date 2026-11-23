@@ -6,6 +6,7 @@ import { committeeLink, committeeNavigation } from '../../services/committeeNavi
 import { CommitteeInspector, type CommitteeTarget } from './CommitteeInspector';
 import { CandidateDeleteDialog } from './CandidateDeleteDialog';
 import { AutomationControl } from './AutomationControl';
+import { SiteSweepPanel } from './SiteSweepPanel';
 import { INNOVATION_AGENTS } from '../../../server/selfEvolution/innovationAgentCatalog.js';
 
 interface Budget {
@@ -263,6 +264,8 @@ export const SelfEvolutionDashboard: React.FC = () => {
           <p className="text-[10px] text-white/40">Classificados por Risco (R1, R2, R3)</p>
         </div>
       </div>
+
+      <SiteSweepPanel getAuthHeader={getAuthHeader} onChanged={fetchDashboardData} />
 
       {/* Catalogo real de agentes; nao declara execucao sem evidencia. */}
       <section className="bg-white/5 border border-white/10 rounded-2xl p-6 space-y-4">

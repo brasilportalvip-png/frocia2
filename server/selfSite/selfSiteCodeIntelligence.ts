@@ -16,6 +16,7 @@ import { GithubAutomationService } from '../selfEvolution/githubAutomationServic
 import { getOperationalTelemetryService } from '../observability/operationalTelemetryRuntime.js';
 import { getSecurityEventService } from '../security/securityEventService.js';
 import { buildCodeContext, buildCodeIndex, isIndexableText, type CodeIndex } from './codeIndex.js';
+import { SiteNoticeService } from '../selfEvolution/siteNoticeService.js';
 
 const MAX_FILE_BYTES = 600_000;
 const VERIFY_THROTTLE_MS = 10 * 60_000;
@@ -86,7 +87,7 @@ export const SelfSiteCodeIntelligence = {
   /** Saúde real do site; cada parte falha sozinha sem derrubar as outras. */
   async siteHealth(): Promise<Record<string, unknown>> {
     const { owner, repo, branch } = repoCoordinates();
-    const [deployed, mainHead, ci, errors, alerts, incidents] = await Promise.allSettled([
+    const [deployed, mainHead, ci, errors, alerts, incidents, notices] = await Promise.allSettled([
       this.deployedCommitSha(),
       resolveGithubCommitSha(owner, repo, branch),
       GithubAutomationService.latestWorkflowRuns('ci.yml', branch, 3),
@@ -100,12 +101,14 @@ export const SelfSiteCodeIntelligence = {
           errorsInSample: failed.length,
           recentErrors: failed.slice(0, 15).map((event) => ({
             at: event.occurredAt, category: event.category, operation: event.operation, resource: event.resource,
-            errorCode: event.errorCode || null, correlationId: event.correlationId, durationMs: event.durationMs ?? null,
+            errorCode: event.errorCode || null, failureCause: event.failureCause || null,
+          correlationId: event.correlationId, durationMs: event.durationMs ?? null,
           })),
         };
       })(),
       getOperationalTelemetryService().listAlerts({ durationMinutes: 24 * 60, limit: 10 }),
       getSecurityEventService().listIncidents(30),
+      SiteNoticeService.list('open', 20),
     ]);
     const value = settledValue;
     const deployedValue = value(deployed) as { sha?: string; source?: string };
@@ -124,6 +127,13 @@ export const SelfSiteCodeIntelligence = {
           eventCount: incident.eventCount, lastSeenAt: incident.lastSeenAt, lastCorrelationId: incident.lastCorrelationId,
         }))
         : value(incidents),
+      // Avisos da varredura completa da auto-evolucao (causa externa, tarefas agendadas, CI, deploy).
+      openNotices: notices.status === 'fulfilled'
+        ? notices.value.map((notice) => ({
+          kind: notice.kind, severity: notice.severity, title: notice.title, detail: notice.detail,
+          instruction: notice.instruction, occurrences: notice.occurrences, lastEventAt: notice.lastEventAt, links: notice.links,
+        }))
+        : value(notices),
     };
   },
 
@@ -271,6 +281,14 @@ export function describeSiteHealth(health: Record<string, unknown>): string {
   const incidents = health.openSecurityIncidents;
   if (!Array.isArray(incidents)) unavailable.push('incidentes de segurança');
   else lines.push(incidents.length ? `- Incidentes de segurança abertos: ${incidents.length} (${incidents.map((incident) => `${String((incident as Record<string, unknown>).category)} · ${String((incident as Record<string, unknown>).severity)}`).join('; ')}).` : '- Incidentes de segurança abertos: nenhum.');
+
+  const notices = health.openNotices;
+  if (Array.isArray(notices) && notices.length) {
+    lines.push(`- Avisos abertos da auto-evolução: ${notices.length}.`);
+    for (const item of notices.slice(0, 6) as Array<Record<string, unknown>>) {
+      lines.push(`  • ${String(item.title)} — ${String(item.detail)} O que fazer: ${String(item.instruction)}`);
+    }
+  }
 
   if (health.deployedIsLatestMain === true) lines.push('- A versão publicada é a mais recente da main.');
   else if (health.deployedIsLatestMain === false) lines.push('- Atenção: a versão publicada NÃO é a mais recente da main (há commit novo ainda não publicado).');
