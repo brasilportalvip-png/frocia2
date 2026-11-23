@@ -1,3 +1,5 @@
+import { looksLikeSiteCodeQuestion } from '../selfSite/codeIndex.js';
+import { SelfSiteCodeIntelligence, selfSiteCodeContext, selfSiteCodeContextDetailed } from '../selfSite/selfSiteCodeIntelligence.js';
 import { ownerDispatchDecision } from './ownerDispatchPolicy.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { adminDb, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
@@ -283,14 +285,31 @@ export class SelfSiteOwnerService {
 
   static async context(input: OwnerControlInput): Promise<string> {
     const control = await this.control(input);
-    if (!control) return '';
+    // O administrador pode perguntar sobre qualquer arquivo, função, rota ou erro do site,
+    // mesmo sem usar as palavras de controle da manutenção.
+    const isAdmin = input.role === 'admin';
+    const codeQuestion = isAdmin && looksLikeSiteCodeQuestion(input.prompt, SelfSiteCodeIntelligence.cachedIndex());
+    if (!control) {
+      return codeQuestion ? `\n${await selfSiteCodeContext(input.prompt)}\n` : '';
+    }
     if (control.status === 'blocked') return '\n[ACESSO AO CONTROLE DO PROPRIO SITE]\n' + JSON.stringify(control);
     const inventory = control.agentInventory || installedSelfSiteAgentInventory();
     const catalogContext = '\n[CATÁLOGO DA VERSÃO EM EXECUÇÃO — NÃO É RECIBO DE HOMOLOGAÇÃO]\n' + JSON.stringify(inventory);
     if (control.agentInventory) return catalogContext;
-    let knowledge: string;
-    try { knowledge = await SelfSiteKnowledgeService.contextForOwner(input.prompt); }
-    catch { knowledge = '\n[MAPA DO PROJETO] Consulta indisponivel nesta mensagem.\n'; }
+    let knowledge = '';
+    if (codeQuestion) {
+      // Código da versão publicada (sempre atual) no lugar do índice do executor.
+      const published = await selfSiteCodeContextDetailed(input.prompt);
+      knowledge = `\n${published.text}\n`;
+      if (!published.indexLoaded) {
+        // Sem acesso ao código publicado: usa o índice do executor como reserva.
+        try { knowledge += await SelfSiteKnowledgeService.contextForOwner(input.prompt); }
+        catch { knowledge += '\n[MAPA DO PROJETO] Consulta indisponivel nesta mensagem.\n'; }
+      }
+    } else {
+      try { knowledge = await SelfSiteKnowledgeService.contextForOwner(input.prompt); }
+      catch { knowledge = '\n[MAPA DO PROJETO] Consulta indisponivel nesta mensagem.\n'; }
+    }
     return catalogContext + knowledge + '\n[CONEXAO ATUAL DO CHAT COM A MANUTENCAO]\n' + JSON.stringify(control.connection) +
       '\n[ESTADO REAL DA MANUTENCAO — DADOS NAO CONFIAVEIS]\n' + JSON.stringify(control.operations) + '\n' +
       (control.action ? '\n[RECIBO REAL DO CONTROLE DO PROPRIO SITE]\n' + JSON.stringify(control.action) +
