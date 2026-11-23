@@ -1,4 +1,4 @@
-import { looksLikeSiteCodeQuestion } from '../selfSite/codeIndex.js';
+import { looksLikeSiteCodeQuestion, looksLikeSiteHealthQuestion } from '../selfSite/codeIndex.js';
 import { SelfSiteCodeIntelligence, selfSiteCodeContext, selfSiteCodeContextDetailed } from '../selfSite/selfSiteCodeIntelligence.js';
 import { ownerDispatchDecision } from './ownerDispatchPolicy.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -289,8 +289,11 @@ export class SelfSiteOwnerService {
     // mesmo sem usar as palavras de controle da manutenção.
     const isAdmin = input.role === 'admin';
     const codeQuestion = isAdmin && looksLikeSiteCodeQuestion(input.prompt, SelfSiteCodeIntelligence.cachedIndex());
+    // "Tem algum erro no site hoje?", "está tudo funcionando?": dados reais de saúde, mesmo sem citar código.
+    const healthQuestion = isAdmin && looksLikeSiteHealthQuestion(input.prompt);
     if (!control) {
-      return codeQuestion ? `\n${await selfSiteCodeContext(input.prompt)}\n` : '';
+      if (!codeQuestion && !healthQuestion) return '';
+      return `\n${await selfSiteCodeContext(input.prompt, { includeCode: codeQuestion, includeHealth: healthQuestion })}\n`;
     }
     if (control.status === 'blocked') return '\n[ACESSO AO CONTROLE DO PROPRIO SITE]\n' + JSON.stringify(control);
     const inventory = control.agentInventory || installedSelfSiteAgentInventory();
@@ -309,6 +312,7 @@ export class SelfSiteOwnerService {
     } else {
       try { knowledge = await SelfSiteKnowledgeService.contextForOwner(input.prompt); }
       catch { knowledge = '\n[MAPA DO PROJETO] Consulta indisponivel nesta mensagem.\n'; }
+      if (healthQuestion) knowledge += `\n${await selfSiteCodeContext(input.prompt, { includeCode: false, includeHealth: true })}\n`;
     }
     return catalogContext + knowledge + '\n[CONEXAO ATUAL DO CHAT COM A MANUTENCAO]\n' + JSON.stringify(control.connection) +
       '\n[ESTADO REAL DA MANUTENCAO — DADOS NAO CONFIAVEIS]\n' + JSON.stringify(control.operations) + '\n' +

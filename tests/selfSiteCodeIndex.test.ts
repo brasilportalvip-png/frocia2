@@ -6,6 +6,7 @@ import {
   extractQueryTerms,
   findFile,
   looksLikeSiteCodeQuestion,
+  looksLikeSiteHealthQuestion,
   referencesTo,
   routeMatchesCall,
 } from '../server/selfSite/codeIndex';
@@ -168,6 +169,17 @@ describe('quando o chat do admin usa o código do site', () => {
     expect(looksLikeSiteCodeQuestion('quem grava em credit_reservations?', index)).toBe(true);
     expect(looksLikeSiteCodeQuestion('crie uma tela de login para o app do meu cliente', index)).toBe(false);
     expect(looksLikeSiteCodeQuestion('qual a previsão do tempo hoje?', index)).toBe(false);
+  });
+
+  it('perguntas de saúde do admin ligam os dados reais (frases reais do dono)', () => {
+    for (const prompt of ['Tem algum erro no site hoje', 'Tem algum erro no site hoje?', 'o site está com problema?',
+      'está tudo funcionando?', 'deu erro no chat agora', 'o login caiu?', 'Tem erro na Froc hoje?', 'algum problema no pagamento hoje?']) {
+      expect(looksLikeSiteHealthQuestion(prompt)).toBe(true);
+    }
+    for (const prompt of ['qual a previsão do tempo hoje?', 'crie uma tela de login para o meu cliente',
+      'tem erro neste código? ```js\nconst a = ;\n```', 'escreva um texto sobre erros comuns de português']) {
+      expect(looksLikeSiteHealthQuestion(prompt)).toBe(false);
+    }
   });
 
   it('reconhece pedido de verificação e de saúde, sem confundir com perguntas', () => {
