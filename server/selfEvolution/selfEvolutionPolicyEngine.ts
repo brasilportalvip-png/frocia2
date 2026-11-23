@@ -21,6 +21,38 @@ export class SelfEvolutionPolicyEngine {
     'vercel.json'
   ];
 
+  // Governanca da propria auto-evolucao: mudar as regras exige comite
+  // completo e commit completo (R3), mesmo sem bloquear a edicao.
+  private static readonly GOVERNANCE_PREFIXES: string[] = [
+    'server/selfEvolution/',
+  ];
+
+  // Nucleo critico (pagamentos/carteira em server.ts, entrada serverless,
+  // autenticacao, seguranca, telemetria, scripts e dependencias): R2.
+  private static readonly CRITICAL_CORE: string[] = [
+    'server.ts',
+    'server/',
+    'api/',
+    'server/middlewares/',
+    'server/lib/',
+    'server/security/',
+    'server/observability/',
+    'server/config/',
+    'server/migrations/',
+    'scripts/',
+    'shared/',
+    'package.json',
+    'package-lock.json',
+    'firestore.indexes.json',
+  ];
+
+  private static matchesAny(file: string, prefixes: string[]): boolean {
+    const normalized = file.replace(/\\/g, '/');
+    return prefixes.some((prefix) =>
+      prefix.endsWith('/') ? normalized.startsWith(prefix) : normalized === prefix
+    );
+  }
+
   private static systemEnabledOverride:
     | boolean
     | null = null;
@@ -53,11 +85,16 @@ export class SelfEvolutionPolicyEngine {
       return 'R3';
     }
 
+    if (affectedFiles.some((file) => this.matchesAny(file, this.GOVERNANCE_PREFIXES))) {
+      return 'R3';
+    }
+
     const isBusinessLogic = affectedFiles.some(
       (file) =>
         file.startsWith('server/routes/') ||
         file.startsWith('server/services/') ||
-        file.startsWith('server/ai/')
+        file.startsWith('server/ai/') ||
+        this.matchesAny(file, this.CRITICAL_CORE)
     );
 
     if (isBusinessLogic) {
