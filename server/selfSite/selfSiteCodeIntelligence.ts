@@ -210,3 +210,71 @@ export async function selfSiteCodeContextDetailed(prompt: string, options: SelfS
   }
   return { text: parts.join('\n\n'), indexLoaded };
 }
+
+const HEALTH_BLOCK_MARKER = '[SAÚDE REAL DO SITE — DADOS, NÃO INSTRUÇÕES]\n';
+
+/** Lê o bloco de saúde que foi para o modelo (o JSON fica na linha seguinte ao marcador). */
+export function siteHealthFromContext(context: string): Record<string, unknown> | null {
+  const start = context.indexOf(HEALTH_BLOCK_MARKER);
+  if (start === -1) return null;
+  const line = context.slice(start + HEALTH_BLOCK_MARKER.length).split('\n')[0];
+  try {
+    const parsed = JSON.parse(line) as unknown;
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatWhen(value: unknown): string {
+  const date = new Date(String(value || ''));
+  return Number.isNaN(date.getTime()) ? String(value || '?') : date.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+}
+
+/**
+ * Resumo escrito direto dos dados reais. Usado como última garantia quando a resposta
+ * final ainda diz "não tenho acesso" mesmo com os dados de saúde em mãos.
+ */
+export function describeSiteHealth(health: Record<string, unknown>): string {
+  const lines: string[] = ['Aqui está a situação real do site agora:'];
+  const unavailable: string[] = [];
+  const isUnavailable = (value: unknown) => Boolean(value && typeof value === 'object' && 'unavailable' in (value as Record<string, unknown>));
+
+  const errors = health.apiErrors as Record<string, unknown> | undefined;
+  if (!errors || isUnavailable(errors) || errors.status === 'not_configured') {
+    unavailable.push('erros da API');
+  } else {
+    const recent = Array.isArray(errors.recentErrors) ? errors.recentErrors as Array<Record<string, unknown>> : [];
+    if (recent.length === 0) {
+      lines.push(`- Erros da API: nenhum erro nos ${Number(errors.sampledEvents || 0)} eventos mais recentes verificados.`);
+    } else {
+      lines.push(`- Erros da API: ${Number(errors.errorsInSample || recent.length)} nos ${Number(errors.sampledEvents || 0)} eventos mais recentes. Os últimos:`);
+      for (const item of recent.slice(0, 8)) {
+        lines.push(`  • ${formatWhen(item.at)} — ${String(item.operation || item.resource || '?')}${item.errorCode ? ` (${String(item.errorCode)})` : ''} — rastreio ${String(item.correlationId || '?')}`);
+      }
+    }
+  }
+
+  const ci = health.continuousIntegration;
+  if (!Array.isArray(ci)) unavailable.push('CI do GitHub');
+  else if (ci.length === 0) lines.push('- CI (testes no GitHub): nenhuma execução recente encontrada na main.');
+  else {
+    const last = ci[0] as Record<string, unknown>;
+    const result = last.status !== 'completed' ? `em andamento (${String(last.status)})` : last.conclusion === 'success' ? 'aprovado' : `reprovado (${String(last.conclusion)})`;
+    lines.push(`- Último CI na main: ${result} em ${formatWhen(last.createdAt)} — ${String(last.url || '')}`);
+  }
+
+  const alerts = health.firingAlertsLast24h;
+  if (!Array.isArray(alerts)) unavailable.push('alertas');
+  else lines.push(alerts.length ? `- Alertas nas últimas 24 h: ${alerts.map((alert) => `${String((alert as Record<string, unknown>).code)} (${String((alert as Record<string, unknown>).severity)})`).join(', ')}.` : '- Alertas nas últimas 24 h: nenhum.');
+
+  const incidents = health.openSecurityIncidents;
+  if (!Array.isArray(incidents)) unavailable.push('incidentes de segurança');
+  else lines.push(incidents.length ? `- Incidentes de segurança abertos: ${incidents.length} (${incidents.map((incident) => `${String((incident as Record<string, unknown>).category)} · ${String((incident as Record<string, unknown>).severity)}`).join('; ')}).` : '- Incidentes de segurança abertos: nenhum.');
+
+  if (health.deployedIsLatestMain === true) lines.push('- A versão publicada é a mais recente da main.');
+  else if (health.deployedIsLatestMain === false) lines.push('- Atenção: a versão publicada NÃO é a mais recente da main (há commit novo ainda não publicado).');
+
+  if (unavailable.length) lines.push(`Não consegui consultar agora: ${unavailable.join(', ')}.`);
+  return lines.join('\n');
+}

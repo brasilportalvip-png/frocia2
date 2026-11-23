@@ -66,6 +66,7 @@ import { GithubAppService } from '../services/githubAppService.js';
 import { readSiteAsContext, resolveSiteTarget } from '../services/siteReaderService.js';
 import { loadFactoryChatContext, describeFactoryStatusForPerson } from '../siteFactory/factoryChatContext.js';
 import { IndependentResponseVerifier, deniesProjectAccess } from '../ai/independentResponseVerifier.js';
+import { describeSiteHealth, siteHealthFromContext } from '../selfSite/selfSiteCodeIntelligence.js';
 import {
   GithubCodeReading,
   githubCodeReadingContext,
@@ -746,6 +747,7 @@ try {
       }
     });
 
+    let selfSiteContext = '';
     try {
       const conversationContext =
         await ConversationContextService.load({
@@ -755,12 +757,15 @@ try {
           projectId,
           prompt: sanitizedPrompt,
         });
+      // Dados reais do próprio site (código publicado, saúde, recibos) — só para o administrador.
+      // Calculado uma vez: vai para o modelo e também para o verificador independente.
+      selfSiteContext = await SelfSiteOwnerService.context({ role: req.user!.role, userId: uid, prompt: sanitizedPrompt,
+        recentMessages: [...conversationContext.recentMessages, ...(conversationContext.continuity?.activeTopic
+          ? [{ role: 'user', content: conversationContext.continuity.activeTopic.content }] : [])] });
            const assembled =
         await ContextBuilder.assemble({
           userId: uid,
-          selfSiteContext: await SelfSiteOwnerService.context({ role: req.user!.role, userId: uid, prompt: sanitizedPrompt,
-            recentMessages: [...conversationContext.recentMessages, ...(conversationContext.continuity?.activeTopic
-              ? [{ role: 'user', content: conversationContext.continuity.activeTopic.content }] : [])] }),
+          selfSiteContext,
           tenantId: req.user!.tenantId,
           userDisplayName: req.user!.name,
           mode: executionMode,
@@ -1099,7 +1104,9 @@ recentMessages:
           sensitivity: plan.classification.sensitivity,
           researchStatus: evidence.researchStatus,
           ragStatus: evidence.ragStatus,
-          projectContext: activeProjectContext,
+          // Sem os dados do próprio site o verificador trocava a resposta certa
+          // ("erros de hoje: ...") por "não tenho acesso aos logs".
+          projectContext: [selfSiteContext, activeProjectContext].filter(Boolean).join('\n\n') || undefined,
           citations: streamCitations.map((citation) => ({
             title: citation.title,
             uri: citation.uri,
@@ -1131,6 +1138,13 @@ recentMessages:
       // Última garantia: com uma construção aberta, a Froc.IA nunca responde que não vê o projeto.
       if (bufferForEvidence && factoryBuildContext && deniesProjectAccess(fullOutput)) {
         fullOutput = describeFactoryStatusForPerson(factoryBuildContext);
+      }
+
+      // Última garantia para o administrador: com os dados reais de saúde em mãos,
+      // a resposta nunca pode dizer que não tem acesso aos logs/monitoramento.
+      if (bufferForEvidence && selfSiteContext && deniesProjectAccess(fullOutput)) {
+        const siteHealth = siteHealthFromContext(selfSiteContext);
+        if (siteHealth) fullOutput = describeSiteHealth(siteHealth);
       }
 
       if (bufferForEvidence) {
