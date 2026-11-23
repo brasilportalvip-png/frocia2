@@ -20,6 +20,8 @@ import { ChatCentral } from './components/ChatCentral';
 import { ArtifactCanvasPanel } from './components/ArtifactCanvasPanel';
 import { useAuth } from './context/AuthContext';
 import { apiClient, ApiClientError } from './services/apiClient';
+import { readSitesSync, readSitesFromIndexedDb, writeSites, mergeSitesById } from './services/siteLocalStore';
+import { CodeWorkspacePanel } from './components/CodeWorkspacePanel';
 import { streamApiEvents } from './services/sseClient';
 import { toAIAttachmentPayloads } from './services/attachmentService';
 import { isProjectEditRequest } from './services/projectEditIntent';
@@ -352,6 +354,23 @@ const fetchConversations = async () => {
     isAuthenticated: false,
   };
 
+  // Projetos salvos neste navegador: localStorage ou, quando ele enche, IndexedDB.
+  const savedSitesKeyRef = useRef<string>('');
+  const loadSavedSitesFor = (key: string) => {
+    savedSitesKeyRef.current = key;
+    const localSites = readSitesSync<GeneratedSite>(key);
+    if (Array.isArray(localSites)) {
+      if (localSites.length > 0) setSavedSites(localSites);
+      return;
+    }
+    void readSitesFromIndexedDb<GeneratedSite>(key).then((sites) => {
+      // Ignora se a conta mudou enquanto a leitura acontecia.
+      if (sites.length > 0 && savedSitesKeyRef.current === key) {
+        setSavedSites((current) => mergeSitesById(current, sites));
+      }
+    });
+  };
+
   // Zero in-memory state and load user-partitioned data whenever account switches
   useEffect(() => {
     const userUid = currentUser.id || 'guest';
@@ -376,17 +395,7 @@ const fetchConversations = async () => {
     if (!isAuthenticated) {
       updateCurrentConversationId(null);
       // Load guest saved sites if present
-      try {
-        const stored = localStorage.getItem(savedSitesKey);
-        if (stored) {
-          const parsed: GeneratedSite[] = JSON.parse(stored);
-          if (parsed && parsed.length > 0) {
-            setSavedSites(parsed);
-          }
-        }
-      } catch (storageError) {
-        console.warn('Não foi possível carregar sites locais do visitante:', storageError);
-      }
+      loadSavedSitesFor(savedSitesKey);
       return;
     }
 
@@ -411,17 +420,7 @@ const fetchConversations = async () => {
     }
 
     // Load partitioned saved sites
-    try {
-      const stored = localStorage.getItem(savedSitesKey);
-      if (stored) {
-        const parsed: GeneratedSite[] = JSON.parse(stored);
-        if (parsed && parsed.length > 0) {
-          setSavedSites(parsed);
-        }
-      }
-    } catch (e) {
-      console.warn('Erro ao ler localStorage do usuário:', e);
-    }
+    loadSavedSitesFor(savedSitesKey);
   }, [currentUser.id, isAuthenticated]);
 
   // Retoma uma pesquisa longa após atualização da página ou queda da conexão.
@@ -623,14 +622,17 @@ const fetchConversations = async () => {
     if (activeSite) setViewMode((mode) => (mode === 'split' ? 'preview' : mode));
   }, [activeSite?.id]);
 
+  const persistSitesList = (sites: GeneratedSite[]) => {
+    void writeSites(getPartitionedKey(LOCAL_STORAGE_KEY_PREFIX, currentUser.id), sites).then((result) => {
+      if (result === 'failed') {
+        setErrorMsg('Não consegui guardar seus projetos neste navegador (espaço cheio). Baixe os projetos importantes pelo botão "Baixar projeto" antes de fechar a página.');
+      }
+    });
+  };
+
   const saveSitesToStorage = (sites: GeneratedSite[]) => {
     setSavedSites(sites);
-    const savedSitesKey = getPartitionedKey(LOCAL_STORAGE_KEY_PREFIX, currentUser.id);
-    try {
-      localStorage.setItem(savedSitesKey, JSON.stringify(sites));
-    } catch (e) {
-      console.warn('Erro ao salvar no localStorage:', e);
-    }
+    persistSitesList(sites);
   };
 
   // Atualiza um projeto salvo sem depender de cópias antigas do estado (o executor da
@@ -639,11 +641,7 @@ const fetchConversations = async () => {
     setActiveSite((current) => (current && current.id === siteId ? { ...current, ...patch } : current));
     setSavedSites((current) => {
       const next = current.map((site) => (site.id === siteId ? { ...site, ...patch } : site));
-      try {
-        localStorage.setItem(getPartitionedKey(LOCAL_STORAGE_KEY_PREFIX, currentUser.id), JSON.stringify(next));
-      } catch (storageError) {
-        console.warn('Erro ao salvar no localStorage:', storageError);
-      }
+      persistSitesList(next);
       return next;
     });
   };
@@ -709,6 +707,37 @@ const fetchConversations = async () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedSites, currentUser?.id]);
 
+  // Volta da instalação do GitHub App: comprova no servidor que a instalação é desta conta.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const params = new URLSearchParams(window.location.search);
+    const installationId = Number(params.get('installation_id'));
+    const code = params.get('code');
+    if (!installationId || !code) return;
+    const state = params.get('state') || undefined;
+    const cleanUrl = () => {
+      ['installation_id', 'code', 'state', 'setup_action'].forEach((key) => params.delete(key));
+      const query = params.toString();
+      window.history.replaceState(null, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`);
+    };
+    cleanUrl();
+    void apiClient<{ claim: { installationId: number; account: string | null } }>('/api/github/installations/claim', {
+      method: 'POST',
+      body: JSON.stringify({ installationId, code, ...(state ? { state } : {}) })
+    })
+      .then((result) => {
+        setChatMessages((prev) => [...prev, {
+          id: `ai-gh-${Date.now()}`,
+          sender: 'ai',
+          text: `GitHub conectado com segurança${result.claim.account ? ` (conta ${result.claim.account})` : ''}. A Froc.IA só grava em branches "froc/..." e a main só muda quando você aprovar o Pull Request.`,
+          timestamp: Date.now()
+        }]);
+      })
+      .catch((error) => {
+        setErrorMsg(error instanceof Error ? error.message : 'Não foi possível confirmar a instalação do GitHub.');
+      });
+  }, [isAuthenticated]);
+
   const handleStartStudioWithPrompt = (prompt: string) => {
     setNavMode('studio');
     handleGenerateSite({
@@ -738,14 +767,7 @@ const fetchConversations = async () => {
             (p) => (p.id.startsWith('local-') || p.id.startsWith('tmpl-')) && !serverIds.has(p.id)
           );
           const merged = [...serverProjects, ...localOnly];
-          try {
-            localStorage.setItem(
-              getPartitionedKey(LOCAL_STORAGE_KEY_PREFIX, currentUser.id),
-              JSON.stringify(merged)
-            );
-          } catch (storageError) {
-            console.warn('Erro ao salvar no localStorage:', storageError);
-          }
+          persistSitesList(merged);
           return merged;
         });
       } catch (e) {
@@ -871,35 +893,86 @@ const fetchConversations = async () => {
 
 
 
+  /**
+   * Edições vão para o código-fonte (e entram no "Baixar projeto") quando o projeto veio do
+   * GitHub e ainda não recebeu alterações feitas só na prévia por versões anteriores.
+   */
+  const editsViaSource = (site: GeneratedSite | null): boolean => {
+    if (!site?.sourceUrl) return false;
+    if (site.compiledFromSource || (site.sourceOverrides && Object.keys(site.sourceOverrides).length > 0)) return true;
+    if (site.previewOnlyEdits) return false;
+    return Math.abs((site.updatedAt || 0) - (site.createdAt || 0)) < 5000;
+  };
+
   // Refine Site with froc.ia AI
   const handleDownloadImportedProject = async () => {
     const site = activeSite;
     if (!site?.sourceUrl) return;
     setErrorMsg(null);
     try {
-      const res = await apiClient<{ filename: string; zipBase64: string; envVariables: string[]; fileCount: number }>('/api/imports/github-site/export', {
+      type ExportPart = {
+        filename: string; part: number; totalParts: number; totalBytes: number; sha256: string;
+        commitSha: string | null; partBase64: string; envVariables: string[]; fileCount: number;
+      };
+      const requestPart = (part: number, commitSha?: string) => apiClient<ExportPart>('/api/imports/github-site/export', {
         method: 'POST',
-        body: JSON.stringify({ url: site.sourceUrl, overrides: site.sourceOverrides || {} })
+        body: JSON.stringify({
+          url: site.sourceUrl,
+          overrides: site.sourceOverrides || {},
+          part,
+          ...(commitSha ? { commitSha } : {})
+        })
       });
-      const bytes = Uint8Array.from(atob(res.zipBase64), (char) => char.charCodeAt(0));
-      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
+      const decode = (base64: string) => Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+      // Projetos grandes vêm em partes (limite de resposta da Vercel); juntamos e conferimos o SHA-256.
+      const first = await requestPart(0);
+      const parts: Uint8Array[] = [decode(first.partBase64)];
+      for (let part = 1; part < first.totalParts; part++) {
+        const next = await requestPart(part, first.commitSha || undefined);
+        if (next.sha256 !== first.sha256) throw new Error('O projeto mudou durante o download. Tente baixar de novo.');
+        parts.push(decode(next.partBase64));
+      }
+      const assembled = new Uint8Array(new ArrayBuffer(first.totalBytes));
+      let offset = 0;
+      for (const chunk of parts) {
+        assembled.set(chunk, offset);
+        offset += chunk.length;
+      }
+      if (offset !== first.totalBytes) throw new Error('O download veio incompleto. Tente de novo.');
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', assembled.buffer)))
+        .map((value) => value.toString(16).padStart(2, '0')).join('');
+      if (digest !== first.sha256) throw new Error('O arquivo baixado não confere. Tente de novo.');
+
+      // Alterações feitas só na prévia (versões antigas do editor): vão junto como arquivo separado.
+      let bytes: Uint8Array = assembled;
+      let previewNote = '';
+      // Inclui também projetos antigos editados antes desta versão (sem a marcação).
+      if ((site.previewOnlyEdits || !editsViaSource(site)) && site.html) {
+        const { unzipSync, zipSync, strToU8 } = await import('fflate');
+        const entries = unzipSync(assembled);
+        entries['froc-previa-editada.html'] = strToU8(site.html);
+        bytes = zipSync(entries, { level: 6 });
+        previewNote = '\n\nAtenção: parte das alterações deste projeto foi feita só na prévia. Ela está no arquivo froc-previa-editada.html dentro do ZIP; as próximas alterações já vão direto para o código.';
+      }
+
+      const blobUrl = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: 'application/zip' }));
       const link = document.createElement('a');
       link.href = blobUrl;
-      link.download = res.filename;
+      link.download = first.filename;
       document.body.appendChild(link);
       link.click();
       link.remove();
-      URL.revokeObjectURL(blobUrl);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
       setChatMessages((prev) => [
         ...prev,
         {
           id: `ai-${Date.now()}`,
           sender: 'ai',
-          text: `Baixei o projeto completo com as suas alterações (${res.fileCount} arquivos).${
-            res.envVariables.length > 0
-              ? `\n\nPara publicar (Vercel, Netlify ou outro), cadastre estas variáveis de ambiente com os seus valores: ${res.envVariables.join(', ')}. Elas estão listadas no arquivo .env.example do ZIP. Nunca me envie os valores no chat.`
+          text: `Baixei o projeto completo com as suas alterações (${first.fileCount} arquivos).${
+            first.envVariables.length > 0
+              ? `\n\nPara publicar (Vercel, Netlify ou outro), cadastre estas variáveis de ambiente com os seus valores: ${first.envVariables.join(', ')}. Elas estão listadas no arquivo .env.example do ZIP. Nunca me envie os valores no chat.`
               : '\n\nEste projeto não usa variáveis de ambiente: é só importar o ZIP no serviço de hospedagem.'
-          }`,
+          }${previewNote}`,
           timestamp: Date.now()
         }
       ]);
@@ -1028,6 +1101,8 @@ const fetchConversations = async () => {
       const updatedSite: GeneratedSite = {
         ...activeSite,
         html: result.html || activeSite.html,
+        // Projeto do GitHub alterado só na prévia: o download avisa e inclui a prévia editada.
+        ...(activeSite.sourceUrl ? { previewOnlyEdits: true } : {}),
         updatedAt: Date.now()
       };
 
@@ -1569,14 +1644,7 @@ const handleGeneralChat = async (
   };
 
   const persistSitesLocally = (sites: GeneratedSite[]) => {
-    try {
-      localStorage.setItem(
-        getPartitionedKey(LOCAL_STORAGE_KEY_PREFIX, currentUser.id),
-        JSON.stringify(sites)
-      );
-    } catch (storageError) {
-      console.warn('Erro ao salvar no localStorage:', storageError);
-    }
+    persistSitesList(sites);
   };
 
   const handleDeleteSite = async (siteId: string): Promise<boolean> => {
@@ -2034,8 +2102,7 @@ const handleGeneralChat = async (
 
   // Projeto importado do GitHub: a IA altera o código-fonte e o servidor recompila.
   if (
-    activeSite?.compiledFromSource &&
-    activeSite.sourceUrl &&
+    editsViaSource(activeSite) &&
     mode !== 'Imagem' &&
     mode !== 'Vídeo' &&
     mode !== 'Pesquisa' &&
@@ -2049,7 +2116,7 @@ const handleGeneralChat = async (
   // Projeto aberto no editor: pedido de alteração no chat altera o projeto.
   if (
     activeSite &&
-    !activeSite.compiledFromSource &&
+    !editsViaSource(activeSite) &&
     mode !== 'Imagem' &&
     mode !== 'Vídeo' &&
     mode !== 'Pesquisa' &&
@@ -2314,6 +2381,7 @@ const handleGeneralChat = async (
   return (
     <div id="froc-app-root" className="froc-app-background h-dvh w-full flex flex-col bg-[#050505] text-white font-sans overflow-hidden antialiased">
       <SiteCommandToast />
+      <CodeWorkspacePanel onCreditsChanged={() => { void refreshProfile(); }} />
 
 
 

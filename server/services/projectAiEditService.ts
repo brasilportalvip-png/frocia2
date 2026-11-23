@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { zipSync } from 'fflate';
 import { ExternalImportError } from './externalImportService.js';
 import { normalizeFiles, type StaticSiteResult } from './staticSiteBundler.js';
 import { compileRepoFiles, loadGithubRepo } from './githubSiteImportService.js';
-import { buildSourceDigest, maskSecrets } from './projectSourceDigest.js';
+import { buildSourceDigest, maskSecrets, maskSecretsWithVault, restoreSecrets, SECRET_PLACEHOLDER_PATTERN } from './projectSourceDigest.js';
 import { expertTeamPolicy } from '../../shared/expertAgentCatalog.js';
 import { creationTeamPolicy } from '../siteFactory/creationTeamService.js';
 
@@ -78,7 +79,7 @@ export function parseAiEdit(raw: unknown): AiEditPlan {
 const TEXT_FILE = /\.(?:tsx?|jsx?|mjs|css|scss|html?|json|md|svg|txt)$/i;
 
 /** Escolhe os arquivos mais úteis para a alteração pedida (cabem no limite de contexto). */
-export function selectEditContext(files: Map<string, Uint8Array>, instruction: string): string {
+export function selectEditContext(files: Map<string, Uint8Array>, instruction: string, vault?: string[]): string {
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const words = Array.from(new Set(instruction.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').split(/[^a-z0-9]+/).filter((w) => w.length >= 4)));
   const scored: Array<{ path: string; text: string; score: number }> = [];
@@ -97,14 +98,14 @@ export function selectEditContext(files: Map<string, Uint8Array>, instruction: s
   const parts: string[] = [];
   for (const file of scored) {
     if (file.text.length > remaining) continue;
-    parts.push(`### ARQUIVO: ${file.path}\n${maskSecrets(file.text)}\n### FIM DE ${file.path}`);
+    parts.push(`### ARQUIVO: ${file.path}\n${vault ? maskSecretsWithVault(file.text, vault) : maskSecrets(file.text)}\n### FIM DE ${file.path}`);
     remaining -= file.text.length;
     if (remaining < 500) break;
   }
   return parts.join('\n\n');
 }
 
-export const EDIT_SYSTEM_PROMPT = `Você é o Froc.IA Project Editor, engenheira(o) sênior de front-end. Altera o código-fonte de um projeto React/Vite/TypeScript já existente conforme o pedido do usuário.
+export const EDIT_SYSTEM_PROMPT = `Você é o Froc.IA Project Editor, engenheira(o) sênior de front-end. Altera o código-fonte de um projeto web já existente (HTML/CSS/JS estático ou React/Vite/TypeScript) conforme o pedido do usuário.
 Responda ESTRITAMENTE em JSON com as chaves:
 - "explanation": 1 a 2 frases em Português dizendo o que foi alterado.
 - "files": array de objetos {"path": "caminho/relativo", "content": "CONTEÚDO COMPLETO E FINAL DO ARQUIVO"}.
@@ -182,7 +183,8 @@ export async function editGithubProject(input: EditProjectInput, askAi: AskAi): 
   let feedback = '';
   let lastBuildError = '';
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const context = selectEditContext(normalized.files, input.instruction);
+    const vault: string[] = [];
+    const context = selectEditContext(normalized.files, input.instruction, vault);
     const user = [
       `PEDIDO DO USUÁRIO:\n${input.instruction}`,
       feedback ? `\nA TENTATIVA ANTERIOR FOI REPROVADA.\n${feedback}\nCorrija e devolva os arquivos de novo.` : '',
@@ -191,7 +193,17 @@ export async function editGithubProject(input: EditProjectInput, askAi: AskAi): 
 
     const plan = parseAiEdit(parseJsonLoose(await askAi({ system: buildEditSystemPrompt(input.instruction, loaded.repository), user })));
     const changes: SourceOverrides = {};
-    for (const file of plan.files) changes[file.path] = file.content;
+    let placeholderLeft = '';
+    for (const file of plan.files) {
+      // Segredos que foram escondidos da IA voltam ao valor original.
+      file.content = restoreSecrets(file.content, vault);
+      if (SECRET_PLACEHOLDER_PATTERN.test(file.content)) placeholderLeft = file.path;
+      changes[file.path] = file.content;
+    }
+    if (placeholderLeft) {
+      feedback = `O arquivo ${placeholderLeft} voltou com um marcador [segredo-oculto]. Mantenha exatamente os marcadores [segredo-oculto-N] que recebeu, sem inventar outros.`;
+      continue;
+    }
 
     const snapshot = new Map<string, Uint8Array | undefined>();
     for (const path of Object.keys(changes)) snapshot.set(path, normalized.files.get(path));
@@ -265,13 +277,23 @@ export interface ExportedProject {
   zip: Uint8Array;
   envVariables: string[];
   fileCount: number;
+  /** Commit exato usado como base (para baixar em partes sem misturar versões). */
+  commitSha?: string;
+  /** SHA-256 do ZIP inteiro: o navegador confere depois de juntar as partes. */
+  sha256: string;
 }
 
 const MAX_EXPORT_BYTES = 15_000_000;
+/** Data fixa nos arquivos do ZIP: o mesmo commit gera sempre o mesmo ZIP, byte a byte. */
+const ZIP_FIXED_MTIME = new Date('2024-01-01T00:00:00Z');
 
 /** ZIP do projeto completo (repositório + alterações da IA) com .env.example, pronto para publicar. */
-export async function exportEditedProject(url: string, overridesInput?: SourceOverrides): Promise<ExportedProject> {
-  const loaded = await loadGithubRepo(url);
+export async function exportEditedProject(
+  url: string,
+  overridesInput?: SourceOverrides,
+  options: { commitSha?: string } = {},
+): Promise<ExportedProject> {
+  const loaded = await loadGithubRepo(url, options.commitSha ? { commitSha: options.commitSha } : { resolveSha: true });
   const normalized = normalizeFiles(loaded.files);
   const encoder = new TextEncoder();
   for (const [path, content] of Object.entries(sanitizeOverrides(overridesInput))) normalized.files.set(path, encoder.encode(content));
@@ -284,9 +306,52 @@ export async function exportEditedProject(url: string, overridesInput?: SourceOv
       `# Variáveis usadas por este projeto. Copie para .env (ou cadastre na Vercel) e preencha os valores.\n${envVariables.map((name) => `${name}=`).join('\n')}\n`,
     );
   }
-  const zip = zipSync(entries, { level: 6 });
+  const ordered: Record<string, Uint8Array> = {};
+  for (const path of Object.keys(entries).sort()) ordered[path] = entries[path];
+  const zip = zipSync(ordered, { level: 6, mtime: ZIP_FIXED_MTIME });
   if (zip.byteLength > MAX_EXPORT_BYTES) {
     throw new ExternalImportError('export_too_large', 'O projeto é grande demais para baixar por aqui. Use o ZIP original do GitHub e aplique as alterações.', 413);
   }
-  return { filename: `${loaded.ctx.repo}-editado.zip`, zip, envVariables, fileCount: Object.keys(entries).length };
+  return {
+    filename: `${loaded.ctx.repo}-editado.zip`, zip, envVariables, fileCount: Object.keys(ordered).length,
+    ...(loaded.commitSha ? { commitSha: loaded.commitSha } : {}),
+    sha256: createHash('sha256').update(zip).digest('hex'),
+  };
+}
+
+/** Cada parte cabe no limite de resposta da Vercel (4,5 MB) mesmo em base64. */
+export const EXPORT_PART_BYTES = 3_000_000;
+
+const exportCache = new Map<string, { exported: ExportedProject; expiresAt: number }>();
+
+/** Mesmo projeto em partes: a 1ª chamada fixa o commit; as seguintes reaproveitam o ZIP em memória. */
+export async function exportEditedProjectPart(
+  url: string,
+  overridesInput: SourceOverrides | undefined,
+  part: number,
+  commitSha?: string,
+): Promise<ExportedProject & { part: number; totalParts: number; totalBytes: number; partBytes: Uint8Array }> {
+  const overridesHash = createHash('sha256').update(JSON.stringify(Object.entries(overridesInput || {}).sort())).digest('hex');
+  const now = Date.now();
+  for (const [key, value] of exportCache) if (value.expiresAt < now) exportCache.delete(key);
+  const cacheKey = commitSha ? `${url}|${commitSha}|${overridesHash}` : '';
+  let exported = cacheKey ? exportCache.get(cacheKey)?.exported : undefined;
+  if (!exported) {
+    exported = await exportEditedProject(url, overridesInput, commitSha ? { commitSha } : {});
+    if (exported.commitSha) {
+      while (exportCache.size >= 3) exportCache.delete(exportCache.keys().next().value as string);
+      exportCache.set(`${url}|${exported.commitSha}|${overridesHash}`, { exported, expiresAt: now + 5 * 60_000 });
+    }
+  }
+  const totalParts = Math.max(1, Math.ceil(exported.zip.byteLength / EXPORT_PART_BYTES));
+  if (!Number.isInteger(part) || part < 0 || part >= totalParts) {
+    throw new ExternalImportError('invalid_export_part', 'Parte do download inválida.', 400);
+  }
+  return {
+    ...exported,
+    part,
+    totalParts,
+    totalBytes: exported.zip.byteLength,
+    partBytes: exported.zip.subarray(part * EXPORT_PART_BYTES, (part + 1) * EXPORT_PART_BYTES),
+  };
 }

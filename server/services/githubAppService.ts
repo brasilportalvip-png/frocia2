@@ -15,9 +15,29 @@ export interface GithubProjectConnection {
   repository: string;
   repositoryId: number;
   permissions: Record<string, string>;
+  /**
+   * true somente quando a conexão foi criada depois de comprovar que a instalação
+   * pertence ao usuário (ou que ele é admin). Conexões antigas sem esta prova são recusadas.
+   */
+  installationVerified?: boolean;
   createdAt: string;
   updatedAt: string;
 }
+
+/** Escritas só em branches de trabalho da Froc.IA; main e a branch padrão ficam protegidas. */
+export const FROC_WRITE_BRANCH_PREFIX = 'froc/';
+
+export function isFrocWriteBranch(branch: string): boolean {
+  return typeof branch === 'string'
+    && branch.startsWith(FROC_WRITE_BRANCH_PREFIX)
+    && branch.length > FROC_WRITE_BRANCH_PREFIX.length
+    && /^[A-Za-z0-9._/-]{1,200}$/.test(branch)
+    && !branch.includes('..')
+    && !branch.endsWith('/')
+    && !branch.endsWith('.lock');
+}
+
+const INSTALLATION_CLAIMS = 'github_installation_claims';
 
 export class GithubAppError extends Error {
   constructor(readonly code: string, message: string, readonly status = 400, readonly diagnostic?: GithubApiDiagnostic) {
@@ -170,9 +190,76 @@ export class GithubAppService {
     });
   }
 
+  /**
+   * Comprova, pelo login OAuth do próprio GitHub, que o usuário tem acesso à instalação
+   * e registra a posse. Sem isso, nenhum usuário comum consegue usar a instalação.
+   */
+  static async claimInstallation(input: {
+    userId: string; tenantId: string; installationId: number; code: string;
+  }): Promise<{ installationId: number; account: string | null }> {
+    if (!isFirebaseAdminConfigured()) throw new GithubAppError('database_not_configured', 'Banco não configurado.', 503);
+    if (!Number.isSafeInteger(input.installationId) || input.installationId <= 0) {
+      throw new GithubAppError('invalid_github_installation', 'Installation ID inválido.');
+    }
+    if (!/^[A-Za-z0-9_-]{8,200}$/.test(input.code || '')) {
+      throw new GithubAppError('invalid_github_oauth_code', 'Código de autorização do GitHub inválido.');
+    }
+    const clientId = required('GITHUB_APP_CLIENT_ID');
+    const clientSecret = required('GITHUB_APP_CLIENT_SECRET');
+
+    const exchange = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'FrocIA-GitHub-App' },
+      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code: input.code }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    }).catch(() => null);
+    const exchanged = exchange && exchange.ok ? await exchange.json().catch(() => null) as Record<string, unknown> | null : null;
+    const userToken = typeof exchanged?.access_token === 'string' ? exchanged.access_token : '';
+    if (!userToken) {
+      throw new GithubAppError('github_oauth_failed', 'O GitHub não confirmou a autorização. Instale o app de novo pelo botão da Froc.IA.', 401);
+    }
+
+    const listed = await githubFetch('/user/installations?per_page=100', userToken) as Record<string, unknown>;
+    const installations = Array.isArray(listed?.installations) ? listed.installations as Array<Record<string, unknown>> : [];
+    const match = installations.find((item) => item?.id === input.installationId);
+    if (!match) {
+      throw new GithubAppError('github_installation_not_owned', 'Esta instalação do GitHub App não pertence à sua conta do GitHub.', 403);
+    }
+    const account = match.account && typeof match.account === 'object'
+      ? String((match.account as Record<string, unknown>).login || '') || null : null;
+
+    const ref = adminDb.collection(INSTALLATION_CLAIMS).doc(String(input.installationId));
+    await adminDb.runTransaction(async (transaction) => {
+      const existing = await transaction.get(ref);
+      const data = existing.data();
+      if (existing.exists && data?.userId && data.userId !== input.userId) {
+        throw new GithubAppError('github_installation_already_claimed', 'Esta instalação já está vinculada a outro usuário da Froc.IA.', 409);
+      }
+      transaction.set(ref, {
+        installationId: input.installationId, userId: input.userId, tenantId: input.tenantId,
+        account, claimedAt: new Date().toISOString(),
+      }, { merge: true });
+    });
+    return { installationId: input.installationId, account };
+  }
+
+  /** Admin pode usar qualquer instalação do app; usuário comum só a que comprovou ser dele. */
+  static async assertInstallationAccess(user: { uid: string; role?: string }, installationId: number): Promise<void> {
+    if (user.role === 'admin') return;
+    if (!Number.isSafeInteger(installationId) || installationId <= 0) {
+      throw new GithubAppError('invalid_github_installation', 'Installation ID inválido.');
+    }
+    if (!isFirebaseAdminConfigured()) throw new GithubAppError('database_not_configured', 'Banco não configurado.', 503);
+    const claim = await adminDb.collection(INSTALLATION_CLAIMS).doc(String(installationId)).get();
+    if (!claim.exists || claim.data()?.userId !== user.uid) {
+      throw new GithubAppError('github_installation_not_owned', 'Instale o GitHub App na sua conta pela Froc.IA antes de conectar este repositório.', 403);
+    }
+  }
+
   static async connectProject(input: {
     userId: string; tenantId: string; projectId: string;
     installationId: number; owner: string; repository: string;
+    role?: string;
   }): Promise<GithubProjectConnection> {
     if (!isFirebaseAdminConfigured()) throw new GithubAppError('database_not_configured', 'Banco não configurado.', 503);
     const project = await adminDb.collection('projects').doc(input.projectId).get();
@@ -180,6 +267,7 @@ export class GithubAppService {
     if (!project.exists || !projectData || projectData.userId !== input.userId || (projectData.tenantId || `user:${projectData.userId}`) !== input.tenantId) {
       throw new GithubAppError('project_not_found', 'Projeto não encontrado ou sem acesso.', 404);
     }
+    await this.assertInstallationAccess({ uid: input.userId, role: input.role }, input.installationId);
     const repositories = await this.listInstallationRepositories(input.installationId);
     const selected = repositories.find((repo) =>
       repo.owner.toLowerCase() === input.owner.toLowerCase() && repo.name.toLowerCase() === input.repository.toLowerCase()
@@ -191,7 +279,7 @@ export class GithubAppService {
     const connection: GithubProjectConnection = {
       id, userId: input.userId, tenantId: input.tenantId, projectId: input.projectId,
       installationId: input.installationId, owner: selected.owner, repository: selected.name,
-      repositoryId: selected.id, permissions: access.permissions, createdAt: now, updatedAt: now,
+      repositoryId: selected.id, permissions: access.permissions, installationVerified: true, createdAt: now, updatedAt: now,
     };
     await adminDb.collection('github_project_connections').doc(id).set(connection, { merge: true });
     return connection;
@@ -204,6 +292,10 @@ export class GithubAppService {
     const connection = snapshot.docs[0]?.data() as GithubProjectConnection | undefined;
     if (!connection || connection.tenantId !== tenantId) {
       throw new GithubAppError('github_connection_not_found', 'Projeto não possui GitHub App autorizado.', 404);
+    }
+    if (connection.installationVerified !== true) {
+      // Conexões criadas antes da verificação de posse da instalação não valem mais.
+      throw new GithubAppError('github_connection_needs_reauthorization', 'Conecte o repositório de novo: a autorização antiga não comprovava a posse da instalação.', 403);
     }
     return connection;
   }
@@ -319,6 +411,9 @@ export class GithubAppService {
     if (!/^[a-f0-9]{40}$/i.test(baseSha) || !/^[A-Za-z0-9._/-]{1,200}$/.test(branch) || branch.includes('..')) {
       throw new GithubAppError('invalid_github_write', 'SHA ou branch inválidos.');
     }
+    if (!isFrocWriteBranch(branch)) {
+      throw new GithubAppError('github_protected_branch', `Por segurança, a Froc.IA só cria branches começando com "${FROC_WRITE_BRANCH_PREFIX}". A main só muda por Pull Request aprovado por você.`, 403);
+    }
     const { token, permissions } = await this.installationToken(connection.installationId);
     if (permissions.contents !== 'write') throw new GithubAppError('github_write_not_authorized', 'Instalação sem permissão Contents: write.', 403);
     const repo = safeOwnerRepo(connection.owner, connection.repository);
@@ -337,6 +432,9 @@ export class GithubAppService {
         !input.message.trim() || Buffer.byteLength(input.content) > 1_000_000 ||
         (input.expectedBlobSha && !/^[a-f0-9]{40}$/i.test(input.expectedBlobSha))) {
       throw new GithubAppError('invalid_github_commit', 'Commit, branch ou arquivo inválido.');
+    }
+    if (!isFrocWriteBranch(input.branch)) {
+      throw new GithubAppError('github_protected_branch', `Por segurança, a Froc.IA só grava em branches começando com "${FROC_WRITE_BRANCH_PREFIX}". A main só muda por Pull Request aprovado por você.`, 403);
     }
     const { token, permissions } = await this.installationToken(connection.installationId);
     if (permissions.contents !== 'write') throw new GithubAppError('github_write_not_authorized', 'Instalação sem permissão Contents: write.', 403);

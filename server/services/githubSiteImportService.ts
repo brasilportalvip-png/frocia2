@@ -73,9 +73,40 @@ export interface LoadedGithubRepo {
   sourceUrl: string;
   branch: string;
   fullDownloadUrl: string;
+  /** SHA exato do commit baixado (quando foi pedido ou fixado). */
+  commitSha?: string;
 }
 
-export async function loadGithubRepo(sourceUrl: string): Promise<LoadedGithubRepo> {
+export interface LoadGithubRepoOptions {
+  /** Commit exato (40 hex) a baixar. Sem ele, baixa a branch padrão. */
+  commitSha?: string;
+  /** Descobre e fixa o SHA da branch padrão antes de baixar. */
+  resolveSha?: boolean;
+}
+
+export const COMMIT_SHA_PATTERN = /^[a-f0-9]{40}$/i;
+
+/** SHA do último commit de uma branch/tag (1 chamada leve à API). */
+export async function resolveGithubCommitSha(owner: string, repository: string, ref: string): Promise<string> {
+  if (!/^[A-Za-z0-9._/-]{1,200}$/.test(ref) || ref.includes('..') || ref.startsWith('/') || ref.endsWith('/')) {
+    throw new ExternalImportError('github_ref_not_found', `Não encontrei a branch, tag ou commit "${ref.slice(0, 80)}" neste repositório.`, 404);
+  }
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/commits/${ref.split('/').map(encodeURIComponent).join('/')}`;
+  const response = await fetchWithTimeout(url, 'application/vnd.github.sha', META_TIMEOUT_MS);
+  if (response.status === 404 || response.status === 422) {
+    throw new ExternalImportError('github_ref_not_found', `Não encontrei a branch, tag ou commit "${ref}" neste repositório.`, 404, response.status);
+  }
+  if (!response.ok) {
+    throw new ExternalImportError('github_api_unavailable', 'O GitHub recusou a leitura agora (possível limite da API). Tente novamente em alguns minutos.', 503, response.status);
+  }
+  const sha = (await response.text()).trim();
+  if (!COMMIT_SHA_PATTERN.test(sha)) {
+    throw new ExternalImportError('github_ref_not_found', 'O GitHub não devolveu um commit válido.', 502);
+  }
+  return sha.toLowerCase();
+}
+
+export async function loadGithubRepo(sourceUrl: string, options: LoadGithubRepoOptions = {}): Promise<LoadedGithubRepo> {
   const { owner, repository, normalizedUrl } = parseGithubRepositoryUrl(sourceUrl);
   const repoPath = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`;
 
@@ -91,8 +122,15 @@ export async function loadGithubRepo(sourceUrl: string): Promise<LoadedGithubRep
     throw new ExternalImportError('private_repository', 'Somente repositórios públicos podem ser importados.', 403);
   }
   const branch = meta.default_branch || 'main';
+  if (options.commitSha !== undefined && !COMMIT_SHA_PATTERN.test(options.commitSha)) {
+    throw new ExternalImportError('invalid_commit_sha', 'Commit inválido.', 400);
+  }
+  const commitSha = options.commitSha
+    ? options.commitSha.toLowerCase()
+    : options.resolveSha ? await resolveGithubCommitSha(owner, repository, branch) : undefined;
 
-  const zipResponse = await fetchWithTimeout(`${repoPath}/zipball/${encodeURIComponent(branch)}`, 'application/vnd.github+json', ZIP_TIMEOUT_MS);
+  const zipRef = commitSha || branch;
+  const zipResponse = await fetchWithTimeout(`${repoPath}/zipball/${encodeURIComponent(zipRef)}`, 'application/vnd.github+json', ZIP_TIMEOUT_MS);
   if (!zipResponse.ok) {
     throw new ExternalImportError('github_zip_failed', 'Não foi possível baixar o repositório completo agora.', 502, zipResponse.status);
   }
@@ -125,6 +163,7 @@ export async function loadGithubRepo(sourceUrl: string): Promise<LoadedGithubRep
     sourceUrl: normalizedUrl,
     branch,
     fullDownloadUrl: `${normalizedUrl}/archive/refs/heads/${encodeURIComponent(branch)}.zip`,
+    ...(commitSha ? { commitSha } : {}),
   };
 }
 

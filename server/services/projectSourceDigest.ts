@@ -19,6 +19,34 @@ export function maskSecrets(text: string): string {
   return SECRET_PATTERNS.reduce((current, pattern) => current.replace(pattern, '[segredo-oculto]'), text);
 }
 
+/**
+ * Igual a maskSecrets, mas numera cada trecho escondido e guarda o valor original no cofre.
+ * Assim, quando a IA devolve o arquivo inteiro, os valores originais voltam para o lugar
+ * (antes, um arquivo com chave pública do Firebase voltava com "[segredo-oculto]" e quebrava).
+ */
+export function maskSecretsWithVault(text: string, vault: string[]): string {
+  return SECRET_PATTERNS.reduce(
+    (current, pattern) => current.replace(pattern, (match) => {
+      vault.push(match);
+      return `[segredo-oculto-${vault.length}]`;
+    }),
+    text
+  );
+}
+
+export const SECRET_PLACEHOLDER_PATTERN = /\[segredo-oculto(?:-\d+)?\]/;
+
+/** Devolve os valores originais no lugar dos marcadores numerados. */
+export function restoreSecrets(text: string, vault: string[]): string {
+  let current = text;
+  for (let round = 0; round < 4; round += 1) {
+    const next = current.replace(/\[segredo-oculto-(\d+)\]/g, (whole, index: string) => vault[Number(index) - 1] ?? whole);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
 function priority(path: string): number {
   const lower = path.toLowerCase();
   if (/^readme/.test(lower)) return 0;

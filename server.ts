@@ -76,6 +76,7 @@ import { toolRouter } from './server/routes/toolRoutes.js';
 import { githubAppRouter } from './server/routes/githubAppRoutes.js';
 import { speechRouter } from './server/routes/speechRoutes.js';
 import { siteCommandRouter } from './server/routes/siteCommandRoutes.js';
+import { codeWorkspaceRouter } from './server/routes/codeWorkspaceRoutes.js';
 import { AIExecutionService } from './server/ai/aiExecutionService.js';
 
 
@@ -172,6 +173,8 @@ export async function createApp() {
   app.use('/api/imports/zip-site', express.json({ limit: '5mb' }));
   // Criador de sites: o projeto inteiro vai junto em cada pedido (até ~850 mil caracteres).
   app.use(['/api/forja/build/stream', '/api/forja/preview/bundle', '/api/forja/projects'], express.json({ limit: '4mb' }));
+  // Modo Engenharia de Código: as alterações acumuladas vão junto em cada pedido (até ~1,5 milhão de caracteres).
+  app.use(['/api/code-workspace/edit', '/api/code-workspace/package'], express.json({ limit: '4mb' }));
   app.use(express.json({ limit: '2mb' }));
   app.use(requestIntegrityMiddleware);
   app.use(operationalTelemetryMiddleware);
@@ -204,6 +207,7 @@ export async function createApp() {
   app.use('/api/tools', toolRouter);
   app.use('/api/github', githubAppRouter);
   app.use('/api/site-commands', siteCommandRouter);
+  app.use('/api/code-workspace', codeWorkspaceRouter);
   app.use(
     '/api/ai/speech',
     requireFeatureFlag('ai_chat'),
@@ -293,7 +297,9 @@ export async function createApp() {
     try {
       const uid = req.user!.uid;
       const email = req.user!.email;
-      let { displayName, avatarUrl } = req.body;
+      let { displayName, avatarUrl } = req.body || {};
+      // Só troca a foto quando o pedido realmente envia o campo avatarUrl.
+      const avatarProvided = Object.prototype.hasOwnProperty.call(req.body || {}, 'avatarUrl');
 
       if (!isFirebaseAdminConfigured() || !adminDb) {
         return res.status(503).json({
@@ -358,7 +364,7 @@ export async function createApp() {
       if (docSnap.exists) {
         const existingData = docSnap.data() || {};
         finalDisplayName = displayName || existingData.displayName || existingData.name || finalDisplayName;
-        finalAvatarUrl = avatarUrl !== undefined ? avatarUrl : (existingData.avatarUrl || finalAvatarUrl);
+        finalAvatarUrl = avatarProvided ? avatarUrl : (existingData.avatarUrl || finalAvatarUrl);
 
         await userRef.update({
           displayName: finalDisplayName,
@@ -955,8 +961,12 @@ export async function createApp() {
       ) {
         await eventRef.update({ processingStatus: 'failed', resultCode: 'mismatched_amount_or_currency' });
 
-        // Record reconciliation case
-        await adminDb.collection('financial_reconciliation_cases').add({
+        // Record reconciliation case (id fixo: reenvios do Mercado Pago não duplicam o caso)
+        const mismatchCaseId = crypto
+          .createHash('sha256')
+          .update(`amount-mismatch:${paymentDocumentId}:${dataId}`)
+          .digest('hex');
+        await adminDb.collection('financial_reconciliation_cases').doc(mismatchCaseId).set({
           userId: paymentData.userId,
           paymentDocumentId,
           providerPaymentId: dataId,
@@ -966,9 +976,11 @@ export async function createApp() {
           status: 'open',
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
-        });
+        }, { merge: true });
 
-        return res.status(400).json({ error: 'Divergencia de valor ou referencia.' });
+        // 200: o evento foi recebido e registrado para conciliação manual; um 4xx faria
+        // o Mercado Pago reenviar o mesmo aviso sem parar. Nenhum crédito é concedido.
+        return res.status(200).json({ received: true, resultCode: 'mismatched_amount_or_currency' });
       }
 
       // Handle official payment status
@@ -1055,6 +1067,15 @@ export async function createApp() {
   // Protected: Check Payment Status
   app.get('/api/payments/:paymentDocumentId', requireAuth, walletLimiter, async (req: AuthenticatedRequest, res) => {
     try {
+      if (!isFirebaseAdminConfigured() || !adminDb) {
+        return res.status(503).json({
+          error: {
+            code: 'database_unavailable',
+            message: 'Banco de dados temporariamente indisponível no servidor.',
+            correlationId: req.correlationId,
+          },
+        });
+      }
       const { paymentDocumentId } = req.params;
       const paymentRef = adminDb.collection('payments').doc(paymentDocumentId);
       const snap = await paymentRef.get();
@@ -1157,6 +1178,15 @@ export async function createApp() {
   // Protected: User Payment History
   app.get('/api/payments', requireAuth, walletLimiter, async (req: AuthenticatedRequest, res) => {
     try {
+      if (!isFirebaseAdminConfigured() || !adminDb) {
+        return res.status(503).json({
+          error: {
+            code: 'database_unavailable',
+            message: 'Banco de dados temporariamente indisponível no servidor.',
+            correlationId: req.correlationId,
+          },
+        });
+      }
       const uid = req.user!.uid;
       const limit = Math.min(Number(req.query.limit || 20), 100);
 
@@ -1229,7 +1259,7 @@ export async function createApp() {
   });
 
   // Legacy AI Route: Chat Assistant
-  app.post('/api/chat/assistant', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/chat/assistant', requireAuth, requireFeatureFlag('ai_chat'), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await AIExecutionService.execute(
         {

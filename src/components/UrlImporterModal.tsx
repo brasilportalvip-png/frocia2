@@ -13,6 +13,7 @@ import {
 import { getIdToken } from '../lib/firebase';
 import { createTextAttachment } from '../services/attachmentService';
 import { UploadedFile } from '../types';
+import { openCodeWorkspace } from './CodeWorkspacePanel';
 
 interface UrlImporterModalProps {
   isOpen: boolean;
@@ -163,7 +164,7 @@ export const UrlImporterModal: React.FC<UrlImporterModalProps> = ({
       const site = payload.site;
       if (!site) throw new Error('O servidor não retornou o site.');
       if (!site.html) {
-        throw new Error(`${site.report.message} ZIP completo: ${site.fullDownloadUrl}`);
+        throw new Error(`${site.report.message} Este repositório não é um site: use "Abrir código para corrigir" para trabalhar no código dele.`);
       }
       window.dispatchEvent(new CustomEvent('froc:open-imported-site', { detail: site }));
       handleClose();
@@ -503,6 +504,23 @@ export const UrlImporterModal: React.FC<UrlImporterModalProps> = ({
           >
             Cancelar
           </button>
+          {importType === 'github' && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = urlInput.trim();
+                if (!target) return;
+                openCodeWorkspace(target);
+                handleClose();
+              }}
+              disabled={!urlInput.trim() || isOpeningSite || isPreparingFile}
+              className="flex items-center gap-1.5 rounded-xl border border-purple-400/50 px-4 py-2.5 text-xs font-extrabold text-purple-200 transition hover:bg-purple-400/10 disabled:cursor-not-allowed disabled:opacity-40"
+              title="Abre qualquer repositório público (ou uma pasta/branch) como código: a IA corrige e você baixa o pacote que abre o Pull Request"
+            >
+              <Github className="h-4 w-4" />
+              Abrir código para corrigir
+            </button>
+          )}
           {importType === 'github' && (
             <button
               type="button"

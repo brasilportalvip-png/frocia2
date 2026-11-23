@@ -2,10 +2,10 @@
 setlocal EnableExtensions
 title Download e instalacao Froc.IA
 
-set "FROC_BRANCH=fix/producao-ferramentas-sessao-20260917"
-set "FROC_DOWNLOAD=%USERPROFILE%\Downloads\frocia2-correcao-avancada.zip"
-set "FROC_TARGET=%USERPROFILE%\Downloads\frocia2-correcao-avancada"
-set "FROC_URL=https://github.com/brasilportalvip-png/frocia2/archive/refs/heads/fix/producao-ferramentas-sessao-20260917.zip"
+set "FROC_BRANCH=main"
+set "FROC_DOWNLOAD=%USERPROFILE%\Downloads\frocia2-main.zip"
+set "FROC_TARGET=%USERPROFILE%\Downloads\frocia2-main"
+set "FROC_URL=https://github.com/brasilportalvip-png/frocia2/archive/refs/heads/main.zip"
 
 echo Baixando o pacote validado da Froc.IA...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -UseBasicParsing -Uri '%FROC_URL%' -OutFile '%FROC_DOWNLOAD%'"
