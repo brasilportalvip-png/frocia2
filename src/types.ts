@@ -24,6 +24,8 @@ export interface GeneratedSite {
   /** Repositório de origem e alterações feitas pela IA sobre ele (só arquivos editados). */
   sourceUrl?: string;
   sourceOverrides?: Record<string, string>;
+  /** Projeto do GitHub que recebeu alterações só na prévia (não no código-fonte). */
+  previewOnlyEdits?: boolean;
   createdAt: number;
   updatedAt: number;
   isFavorite?: boolean;

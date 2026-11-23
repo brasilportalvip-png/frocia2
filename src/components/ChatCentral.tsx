@@ -56,7 +56,8 @@ import { CameraScannerModal } from './CameraScannerModal';
 import { CodeSnippetModal } from './CodeSnippetModal';
 import { MessageZipButton } from './MessageZipButton';
 import { isProjectCreationRequest } from '../services/projectCreationIntent';
-import { extractGithubImportRequest } from '../services/githubImportIntent';
+import { extractGithubCodeRequest, extractGithubImportRequest } from '../services/githubImportIntent';
+import { openCodeWorkspace } from './CodeWorkspacePanel';
 import { UrlImporterModal } from './UrlImporterModal';
 import { VoiceRecorderModal } from './VoiceRecorderModal';
 import { ZipInspectorModal } from './ZipInspectorModal';
@@ -1324,6 +1325,15 @@ export const ChatCentral: React.FC<
     const textToSend =
       normalizedText ||
       'Analise os arquivos que foram anexados.';
+
+    // Modo Engenharia: "corrija o bug em https://github.com/dono/repo" ou link de pasta/arquivo
+    // abre o repositório como código (corrigir e gerar o pacote que abre o Pull Request).
+    const githubCodeUrl = extractGithubCodeRequest(normalizedText);
+    if (githubCodeUrl && attachedFiles.length === 0) {
+      openCodeWorkspace(githubCodeUrl);
+      setInputText('');
+      return;
+    }
 
     // Atalho: "importe https://github.com/dono/repo" abre o importador ja preenchido.
     const githubImportUrl = extractGithubImportRequest(normalizedText);

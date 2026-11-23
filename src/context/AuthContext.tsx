@@ -86,7 +86,8 @@ export const AuthProvider: React.FC<{
               fbUser.displayName?.trim() ||
               fbUser.email?.split('@')[0] ||
               'Usuário',
-            avatarUrl: cleanAvatar
+            // Sem foto no login: não envia o campo, para não apagar a foto já salva no perfil.
+            ...(cleanAvatar ? { avatarUrl: cleanAvatar } : {})
           })
         }
       );

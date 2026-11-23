@@ -8,7 +8,7 @@ import {
   ExternalImportService
 } from '../services/externalImportService.js';
 import { importGithubSite, importZipSite, MAX_UPLOADED_ZIP_BYTES } from '../services/githubSiteImportService.js';
-import { editGithubProject, exportEditedProject, sanitizeOverrides } from '../services/projectAiEditService.js';
+import { editGithubProject, exportEditedProjectPart, sanitizeOverrides } from '../services/projectAiEditService.js';
 import { CreditWalletService, InsufficientCreditsError } from '../services/creditWalletService.js';
 import { FeatureFlagService, FeatureFlagDisabledError } from '../services/featureFlagService.js';
 import { GeminiFailoverService } from '../ai/geminiFailoverService.js';
@@ -291,7 +291,8 @@ externalImportRouter.post(
 
 const exportLimiter = createRateLimiter({
   windowMs: 60 * 1000,
-  max: 4,
+  // Um download grande usa até 5 chamadas (uma por parte).
+  max: 12,
   keyPrefix: 'external-import-project-export'
 });
 
@@ -309,7 +310,10 @@ externalImportRouter.post(
     const parsed = z
       .object({
         url: z.string().trim().min(8).max(2048),
-        overrides: z.record(z.string(), z.string()).optional()
+        overrides: z.record(z.string(), z.string()).optional(),
+        // Download em partes: projetos grandes passam do limite de resposta da Vercel (4,5 MB).
+        part: z.number().int().min(0).max(10).optional(),
+        commitSha: z.string().regex(/^[a-f0-9]{40}$/i).optional()
       })
       .strict()
       .safeParse(req.body);
@@ -319,11 +323,23 @@ externalImportRouter.post(
       });
     }
     try {
-      const exported = await exportEditedProject(parsed.data.url, sanitizeOverrides(parsed.data.overrides));
+      const exported = await exportEditedProjectPart(
+        parsed.data.url,
+        sanitizeOverrides(parsed.data.overrides),
+        parsed.data.part ?? 0,
+        parsed.data.commitSha
+      );
       res.setHeader('Cache-Control', 'no-store');
       return res.status(200).json({
         filename: exported.filename,
-        zipBase64: Buffer.from(exported.zip).toString('base64'),
+        part: exported.part,
+        totalParts: exported.totalParts,
+        totalBytes: exported.totalBytes,
+        sha256: exported.sha256,
+        commitSha: exported.commitSha || null,
+        partBase64: Buffer.from(exported.partBytes).toString('base64'),
+        // Compatibilidade: quando cabe numa parte só, o ZIP inteiro também vem aqui.
+        ...(exported.totalParts === 1 ? { zipBase64: Buffer.from(exported.zip).toString('base64') } : {}),
         envVariables: exported.envVariables,
         fileCount: exported.fileCount,
         correlationId

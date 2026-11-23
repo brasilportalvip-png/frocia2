@@ -59,7 +59,7 @@ const MIME: Record<string, string> = {
 
 const BUILD_SOURCE_EXT = /\.(?:tsx|ts|jsx|vue|svelte)(?:[?#]|$)/i;
 
-function isSensitivePath(path: string): boolean {
+export function isSensitivePath(path: string): boolean {
   const lower = path.toLowerCase();
   const segments = lower.split('/');
   const base = segments[segments.length - 1] || '';

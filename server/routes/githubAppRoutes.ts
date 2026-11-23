@@ -48,6 +48,30 @@ function stateFor(req: AuthenticatedRequest): string {
   return `${payload}.${signature}`;
 }
 
+/** Confere o state assinado devolvido pelo GitHub (mesmo usuário, dentro do prazo). */
+export function verifyState(state: string, uid: string, now = Date.now()): boolean {
+  const secret = process.env.GITHUB_APP_STATE_SECRET?.trim();
+  if (!secret || secret.length < 32 || typeof state !== 'string') return false;
+  const [payload, signature] = state.split('.');
+  if (!payload || !signature) return false;
+  const expected = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  const a = Buffer.from(signature);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { uid?: string; exp?: number };
+    return data.uid === uid && typeof data.exp === 'number' && data.exp > now;
+  } catch {
+    return false;
+  }
+}
+
+const claimSchema = z.object({
+  installationId: z.number().int().positive(),
+  code: z.string().regex(/^[A-Za-z0-9_-]{8,200}$/),
+  state: z.string().max(1000).optional(),
+}).strict();
+
 function failure(res: any, error: unknown) {
   const appError = error instanceof GithubAppError
     ? error : new GithubAppError('github_app_failed', 'Operação do GitHub App falhou.', 500);
@@ -63,8 +87,28 @@ githubAppRouter.get('/install-url', (req: AuthenticatedRequest, res) => {
 githubAppRouter.get('/installations/:installationId/repositories', async (req: AuthenticatedRequest, res) => {
   try {
     const installationId = Number(req.params.installationId);
+    await GithubAppService.assertInstallationAccess(req.user!, installationId);
     const repositories = await GithubAppService.listInstallationRepositories(installationId);
     return res.json({ repositories });
+  } catch (error) { return failure(res, error); }
+});
+
+// Volta da instalação do GitHub App (com "Request user authorization (OAuth) during installation"
+// ativado): o GitHub entrega installation_id + code; aqui comprovamos que a instalação é do usuário.
+githubAppRouter.post('/installations/claim', async (req: AuthenticatedRequest, res) => {
+  const parsed = claimSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: { code: 'invalid_github_claim', message: parsed.error.issues[0].message } });
+  }
+  if (parsed.data.state && !verifyState(parsed.data.state, req.user!.uid)) {
+    return res.status(403).json({ error: { code: 'invalid_github_state', message: 'A instalação não foi iniciada por esta conta ou expirou. Tente de novo.' } });
+  }
+  try {
+    const result = await GithubAppService.claimInstallation({
+      userId: req.user!.uid, tenantId: req.user!.tenantId,
+      installationId: parsed.data.installationId, code: parsed.data.code,
+    });
+    return res.status(201).json({ claim: result });
   } catch (error) { return failure(res, error); }
 });
 
@@ -104,6 +148,7 @@ githubAppRouter.post('/connections', async (req: AuthenticatedRequest, res) => {
         installationId,
         owner,
         repository,
+        role: req.user!.role,
       });
 
     return res.status(201).json({

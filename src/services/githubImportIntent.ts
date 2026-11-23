@@ -45,3 +45,32 @@ export function extractGithubImportRequest(text: string): string | null {
   if (!owner || !repo) return null;
   return `https://github.com/${owner}/${repo}`;
 }
+
+const CODE_URL_PATTERN = /https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/(?:tree|blob)\/[^\s<>"'`]+)?/i;
+const CODE_FIX_VERB = new RegExp(
+  '\\b(?:' + [
+    'corrij\\w*', 'corrig\\w*', 'corrige', 'consert\\w*', 'arrum\\w*', 'resolv\\w*', 'refator\\w*',
+    'debug\\w*', 'depur\\w*', 'fix', 'patch', 'modo engenharia'
+  ].join('|') + ')\\b'
+);
+const OPEN_CODE_PHRASE = /\b(?:abr\w*|edit\w*|mostr\w*|ver|veja|trabalh\w*)\s+(?:o\s+|no\s+|com\s+o\s+)?codigo\b/;
+
+/**
+ * Reconhece pedidos para trabalhar no CÓDIGO de um repositório (Modo Engenharia):
+ * - link de pasta/arquivo (github.com/dono/repo/tree/... ou /blob/...), fora de perguntas;
+ * - link do repositório + pedido de correção ("corrija", "conserte", "refatore", "abra o código"...).
+ * Devolve o link completo (com branch/pasta) ou null.
+ */
+export function extractGithubCodeRequest(text: string): string | null {
+  const match = (text || '').match(CODE_URL_PATTERN);
+  if (!match) return null;
+  const url = match[0].replace(/[.,;:!?)\]]+$/, '');
+  const normalized = normalize(text);
+  if (QUESTION_START.test(normalized)) return null;
+  const isPathLink = /\/(?:tree|blob)\//i.test(url);
+  const wantsCode = CODE_FIX_VERB.test(normalized) || OPEN_CODE_PHRASE.test(normalized);
+  // Pedido de importar ("importe", "traga", "clone"...) sem pedido de correção continua no importador.
+  if (!wantsCode && STRONG_VERB.test(normalized)) return null;
+  if (isPathLink || wantsCode) return url;
+  return null;
+}
