@@ -160,7 +160,8 @@ internalRouter.post('/migrations/apply', requireCronSecret, async (req: Authenti
 /**
  * Internal route to expire stale credit reservations
  */
-internalRouter.post('/wallet/expire-reservations', requireCronSecret, async (req: AuthenticatedRequest, res) => {
+// GET para agendamento da Vercel (que só chama GET) e POST para execução manual.
+const expireReservationsHandler = async (req: AuthenticatedRequest, res: any) => {
   try {
     if (!adminDb) {
       return res.json({ expiredCount: 0, reason: 'firebase_not_configured' });
@@ -219,7 +220,9 @@ internalRouter.post('/wallet/expire-reservations', requireCronSecret, async (req
       },
     });
   }
-});
+};
+internalRouter.get('/wallet/expire-reservations', requireCronSecret, expireReservationsHandler);
+internalRouter.post('/wallet/expire-reservations', requireCronSecret, expireReservationsHandler);
 
 /**
  * Internal route for basic automated reconciliation

@@ -77,7 +77,7 @@ const severityRank: Record<SecurityEventSeverity, number> = {
   critical: 3,
 };
 
-const allowedTransitions: Record<SecurityIncidentStatus, SecurityIncidentStatus[]> = {
+export const allowedTransitions: Record<SecurityIncidentStatus, SecurityIncidentStatus[]> = {
   open: ['investigating', 'contained'],
   investigating: ['contained', 'resolved'],
   contained: ['investigating', 'resolved'],

@@ -277,6 +277,21 @@ conversationRouter.delete('/:id', requireAuth, async (req: AuthenticatedRequest,
   }
 });
 
+export const MAX_MESSAGE_CONTENT_CHARS = 200_000;
+export const MAX_MESSAGE_DOCUMENT_BYTES = 900_000;
+
+/** Devolve a mensagem de erro para o usuário, ou null se a mensagem cabe no banco. */
+export function messageSizeProblem(input: { content: string; attachments: unknown; citations: unknown }): string | null {
+  if (input.content.length > MAX_MESSAGE_CONTENT_CHARS) {
+    return `A mensagem tem ${input.content.length.toLocaleString('pt-BR')} caracteres; o máximo é ${MAX_MESSAGE_CONTENT_CHARS.toLocaleString('pt-BR')}. Divida em partes ou envie o texto como arquivo anexo.`;
+  }
+  const bytes = Buffer.byteLength(JSON.stringify({ c: input.content, a: input.attachments, s: input.citations }), 'utf8');
+  if (bytes > MAX_MESSAGE_DOCUMENT_BYTES) {
+    return 'A mensagem com os anexos passa de 900 KB e não cabe no histórico. Envie arquivos grandes pelo botão de anexos, que guarda só a referência.';
+  }
+  return null;
+}
+
 // GET /api/conversations/:id/messages
 conversationRouter.get('/:id/messages', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
@@ -364,6 +379,16 @@ conversationRouter.post('/:id/messages', requireAuth, async (req: AuthenticatedR
 
     if (!content || typeof content !== 'string' || content.trim().length === 0) {
       return res.status(400).json({ error: { code: 'missing_content', message: 'Conteúdo da mensagem é obrigatório.', correlationId: req.correlationId } });
+    }
+
+    if (!Array.isArray(attachments) || !Array.isArray(citations)) {
+      return res.status(400).json({ error: { code: 'invalid_message_payload', message: 'Anexos e citações da mensagem estão em formato inválido.', correlationId: req.correlationId } });
+    }
+
+    // Um documento do Firestore tem no máximo 1 MiB: avisa com clareza em vez de falhar com erro 500.
+    const sizeProblem = messageSizeProblem({ content, attachments, citations });
+    if (sizeProblem) {
+      return res.status(413).json({ error: { code: 'message_too_large', message: sizeProblem, correlationId: req.correlationId } });
     }
 
     // Validate conversation existence and ownership

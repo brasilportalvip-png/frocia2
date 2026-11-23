@@ -1,4 +1,4 @@
-import { adminDb } from '../lib/firebaseAdmin.js';
+import { adminDb, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
 import { FieldValue } from 'firebase-admin/firestore';
 import crypto from 'crypto';
 
@@ -166,13 +166,77 @@ export function assertWalletInvariants(wallet: {
   }
 }
 
+/** Última limpeza de reservas vencidas por usuário (evita consultas repetidas na mesma instância). */
+const lastExpiredSweepByUser = new Map<string, number>();
+const EXPIRED_SWEEP_INTERVAL_MS = 60_000;
+/** Folga depois do vencimento, para não disputar com uma confirmação no último segundo. */
+const EXPIRED_SWEEP_GRACE_MS = 2 * 60_000;
+
+function timestampToMs(value: unknown): number {
+  if (!value) return Number.NaN;
+  const maybe = value as { toDate?: () => Date };
+  if (typeof maybe.toDate === 'function') return maybe.toDate().getTime();
+  return new Date(value as string | number | Date).getTime();
+}
+
 export class CreditWalletService {
+  /**
+   * Devolve ao saldo disponível as reservas vencidas do próprio usuário.
+   * Reservas presas acontecem quando a Vercel encerra uma operação no limite de tempo,
+   * quando o usuário fecha a página no meio de um vídeo ou quando um estorno falha.
+   * Não depende de agendamento: roda quando o saldo é consultado ou falta crédito.
+   * Usa só igualdades (userId + status), que o Firestore atende sem índice composto.
+   */
+  static async releaseExpiredReservationsForUser(userId: string, options: { now?: number; force?: boolean } = {}): Promise<number> {
+    // Sem credenciais reais (testes/ambiente local) não consulta o banco.
+    if (!adminDb || !isFirebaseAdminConfigured() || typeof userId !== 'string' || !userId) return 0;
+    const now = options.now ?? Date.now();
+    const last = lastExpiredSweepByUser.get(userId) || 0;
+    if (!options.force && now - last < EXPIRED_SWEEP_INTERVAL_MS) return 0;
+    if (lastExpiredSweepByUser.size > 10_000) lastExpiredSweepByUser.clear();
+    lastExpiredSweepByUser.set(userId, now);
+
+    const snap = await adminDb
+      .collection('credit_reservations')
+      .where('userId', '==', userId)
+      .where('status', '==', 'reserved')
+      .limit(50)
+      .get();
+
+    let released = 0;
+    for (const doc of snap.docs) {
+      const expiresAtMs = timestampToMs(doc.data()?.expiresAt);
+      if (!Number.isFinite(expiresAtMs) || expiresAtMs > now - EXPIRED_SWEEP_GRACE_MS) continue;
+      try {
+        await this.expireReservation({
+          userId,
+          reservationId: doc.id,
+          systemIdempotencyKey: `auto-expire-${doc.id}`,
+        });
+        released += 1;
+      } catch (error) {
+        console.warn('Não foi possível devolver uma reserva vencida:', {
+          userId,
+          reservationId: doc.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return released;
+  }
+
   /**
    * Reads current user wallet balance from Firestore users/{userId}.
    */
   static async getBalance(userId: string): Promise<WalletBalance> {
     if (!adminDb) {
       throw new WalletUnavailableError('Banco de dados indisponível (adminDb não inicializado).');
+    }
+
+    try {
+      await this.releaseExpiredReservationsForUser(userId);
+    } catch (sweepError) {
+      console.warn('Limpeza de reservas vencidas indisponível:', sweepError instanceof Error ? sweepError.message : sweepError);
     }
 
     try {
@@ -213,6 +277,23 @@ export class CreditWalletService {
    * Reserves credits for an upcoming operation with deterministic doc ID & reservation tracking.
    */
   static async reserveCredits(params: ReserveCreditsParams): Promise<ReserveCreditsResult> {
+    try {
+      return await this.reserveCreditsOnce(params);
+    } catch (error) {
+      if (!(error instanceof InsufficientCreditsError)) throw error;
+      // Pode faltar crédito só porque há reservas vencidas presas: devolve e tenta uma vez mais.
+      let released = 0;
+      try {
+        released = await this.releaseExpiredReservationsForUser(params.userId, { force: true });
+      } catch (sweepError) {
+        console.warn('Limpeza de reservas vencidas indisponível:', sweepError instanceof Error ? sweepError.message : sweepError);
+      }
+      if (released === 0) throw error;
+      return this.reserveCreditsOnce(params);
+    }
+  }
+
+  private static async reserveCreditsOnce(params: ReserveCreditsParams): Promise<ReserveCreditsResult> {
     const { userId, amount, operation, idempotencyKey } = params;
 
     if (!Number.isInteger(amount) || amount <= 0) {

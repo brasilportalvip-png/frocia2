@@ -4,6 +4,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const store = vi.hoisted(() => ({ docs: new Map<string, Record<string, unknown>>(), queryResult: [] as Record<string, unknown>[] }));
 
 vi.mock('../server/lib/firebaseAdmin.js', () => ({
+  adminApp: undefined,
+  adminAuth: undefined,
+  getMediaStorageBucket: async () => { throw new Error('sem storage no teste'); },
+  hasFullServiceAccountCredentials: () => true,
   isFirebaseAdminConfigured: () => true,
   adminDb: {
     collection: (name: string) => ({
