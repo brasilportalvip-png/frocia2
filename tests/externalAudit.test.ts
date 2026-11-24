@@ -25,7 +25,7 @@ import { externalAuditReply } from '../server/externalAudit/externalAuditChatSer
 import { ExternalAuditRunner, verifyWorkerSignature } from '../server/externalAudit/externalAuditRunner.js';
 import { branchPullRequestState, openAuditPullRequest, type GithubApi } from '../server/externalAudit/githubPullRequest.js';
 import { formatAuditEvent } from '../server/externalAudit/externalAuditMessages.js';
-import { auditRequestUrls, isAuditConversationMessage, isMergeOkCommand, isOpenPullRequestCommand } from '../shared/externalAuditIntent.js';
+import { auditRequestUrls, isAuditConversationMessage, isAuditFollowUp, isMergeOkCommand, isOpenPullRequestCommand } from '../shared/externalAuditIntent.js';
 
 const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 
@@ -265,6 +265,15 @@ describe('auditoria externa: tudo pela conversa', () => {
     // Pedir de novo enquanto roda não duplica.
     expect(await externalAuditReply(service, { ...admin, prompt: 'audite https://github.com/dono/app' })).toMatch(/já está na fila/);
     expect(rows.get('external_audits')!.size).toBe(1);
+  });
+
+  it('"ok" e "e aí?" durante a auditoria respondem o andamento real, não o chat comum', async () => {
+    const { service } = makeService();
+    expect(await externalAuditReply(service, { ...admin, prompt: 'ok' })).toBeNull();
+    await externalAuditReply(service, { ...admin, prompt: 'faça uma auditoria completa em https://github.com/dono/app' });
+    for (const prompt of ['ok', 'e aí?', 'cadê', 'aguardando']) expect(await externalAuditReply(service, { ...admin, prompt })).toMatch(/dono\/app\*\* foi pedida .* na fila do executor/);
+    expect(await externalAuditReply(service, { ...admin, prompt: 'ok, agora me fale sobre o tempo em São Paulo' })).toBeNull();
+    expect(isAuditFollowUp('merge ok')).toBe(false);
   });
 
   it('ZIP: guarda o arquivo, audita e pede o repositório para abrir o PR', async () => {

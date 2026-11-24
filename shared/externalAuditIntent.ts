@@ -58,3 +58,11 @@ export function isAuditStatusQuestion(text: string): boolean {
 export function isAuditConversationMessage(text: string): boolean {
   return Boolean(auditRequestUrls(text)?.sourceUrl) || isMergeOkCommand(text) || isOpenPullRequestCommand(text) || isAuditStatusQuestion(text);
 }
+
+const FOLLOW_UP = /^(?:ok+|okay|blz|beleza|certo|ta bom|ta|tudo bem|show|perfeito|valeu|obrigad[oa]|aguardando|esperando|to esperando|estou esperando|e ai|e agora|e entao|cade|cade o resultado|e o resultado|ja foi|terminou|acabou|\?+|\.+)[\s!?.]*$/;
+
+/** "ok", "e aí?", "cadê?" logo depois de pedir a auditoria: quem responde é o andamento real, não o chat comum. */
+export function isAuditFollowUp(text: string): boolean {
+  const normalized = normalize(text || '');
+  return normalized.split(/\s+/).length <= 5 && FOLLOW_UP.test(normalized);
+}
