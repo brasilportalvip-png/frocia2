@@ -123,16 +123,12 @@ export interface DbLike {
   collection(name: string): CollectionLike;
   runTransaction<T>(fn: (tx: TransactionLike) => Promise<T>): Promise<T>;
 }
-export interface BucketLike {
-  file(path: string): {
-    save(data: Buffer, options?: any): Promise<unknown>;
-    download(): Promise<[Buffer]>;
-  };
-}
+/** Dados grandes (ZIP enviado e correções) ficam no Firestore em pedaços: não depende do Storage. */
+export const EXTERNAL_AUDIT_BLOBS = 'external_audit_blobs';
+const BLOB_PART_CHARS = 900_000;
 
 export interface ExternalAuditServiceDeps {
   db: DbLike;
-  bucket: () => Promise<BucketLike>;
   dispatch: () => Promise<{ success: boolean; message: string }>;
   /** Credencial com escrita no repositório auditado (GitHub App ou token). */
   writeApi: (owner: string, repo: string) => Promise<GithubApi>;
@@ -161,11 +157,36 @@ export class ExternalAuditService {
     return this.deps.db.collection(EXTERNAL_AUDITS).doc(id);
   }
 
+  /** Grava um conteúdo em pedaços (base64, até ~900 KB cada) e devolve a referência. */
+  async putBlob(key: string, data: Buffer): Promise<string> {
+    const encoded = data.toString('base64');
+    const parts = Math.max(1, Math.ceil(encoded.length / BLOB_PART_CHARS));
+    for (let n = 0; n < parts; n++) {
+      await this.deps.db.collection(EXTERNAL_AUDIT_BLOBS).doc(`${key}_${n}`).set({ key, n, data: encoded.slice(n * BLOB_PART_CHARS, (n + 1) * BLOB_PART_CHARS) });
+    }
+    await this.deps.db.collection(EXTERNAL_AUDIT_BLOBS).doc(key).set({ key, parts, sha256: sha256(data), bytes: data.length, createdAt: this.now() });
+    return key;
+  }
+
+  async getBlob(key: string): Promise<Buffer> {
+    const meta = await this.deps.db.collection(EXTERNAL_AUDIT_BLOBS).doc(key).get();
+    if (!meta.exists) throw new Error(`conteúdo ${key} não encontrado`);
+    const { parts, sha256: expected } = meta.data();
+    let encoded = '';
+    for (let n = 0; n < parts; n++) {
+      const part = await this.deps.db.collection(EXTERNAL_AUDIT_BLOBS).doc(`${key}_${n}`).get();
+      if (!part.exists) throw new Error(`conteúdo ${key} incompleto`);
+      encoded += part.data().data;
+    }
+    const data = Buffer.from(encoded, 'base64');
+    if (sha256(data) !== expected) throw new Error(`conteúdo ${key} corrompido`);
+    return data;
+  }
+
   /** Guarda o ZIP enviado no chat até o administrador pedir a auditoria (1 hora). */
   async stageZip(uid: string, zip: Buffer, fileName: string): Promise<{ fileName: string; sizeBytes: number }> {
     const safeName = String(fileName || 'projeto.zip').replace(/[^A-Za-z0-9._ -]/g, '_').slice(0, 120) || 'projeto.zip';
-    const storagePath = `external-audits/uploads/${uid.replace(/[^A-Za-z0-9_-]/g, '_')}/${this.newId()}.zip`;
-    await (await this.deps.bucket()).file(storagePath).save(zip, { contentType: 'application/zip', resumable: false });
+    const storagePath = await this.putBlob(`zip_${this.newId()}`, zip);
     await this.deps.db.collection(EXTERNAL_AUDIT_UPLOADS).doc(uid).set({ uid, fileName: safeName, storagePath, sha256: sha256(zip), sizeBytes: zip.length, expiresAt: this.now() + ZIP_UPLOAD_TTL_MS });
     return { fileName: safeName, sizeBytes: zip.length };
   }
@@ -243,9 +264,7 @@ export class ExternalAuditService {
   }
 
   async saveResult(doc: ExternalAuditDoc, stored: StoredAuditResult): Promise<string> {
-    const resultPath = `external-audits/${doc.id}/result.json`;
-    await (await this.deps.bucket()).file(resultPath).save(Buffer.from(JSON.stringify(stored)), { contentType: 'application/json', resumable: false });
-    return resultPath;
+    return this.putBlob(`result_${doc.id}`, Buffer.from(JSON.stringify(stored), 'utf8'));
   }
 
   /** Abre (ou atualiza) o Pull Request com as correções guardadas. */
@@ -258,7 +277,7 @@ export class ExternalAuditService {
       pr = { number: null, url: null, error: 'falta o repositório: me diga em qual repositório do GitHub abrir o PR (mande o link).', installUrl: null, at: this.now() };
     } else {
       try {
-        const [data] = await (await this.deps.bucket()).file(doc.result.resultPath).download();
+        const data = await this.getBlob(doc.result.resultPath);
         const stored = JSON.parse(data.toString('utf8')) as StoredAuditResult;
         const api = await this.deps.writeApi(target.owner, target.repo);
         const opened = await openAuditPullRequest(api, {

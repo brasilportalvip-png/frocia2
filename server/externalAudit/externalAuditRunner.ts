@@ -77,7 +77,7 @@ export class ExternalAuditRunner {
       return { claimed: { ...doc, ...update } as ExternalAuditDoc };
     });
     if (outcome?.exhausted) {
-      await this.service.postMessage(outcome.exhausted, formatAuditFailed(outcome.exhausted.label, 'o executor falhou em 3 tentativas seguidas.'));
+      await this.say(outcome.exhausted, formatAuditFailed(outcome.exhausted.label, `o executor falhou em 3 tentativas seguidas${outcome.exhausted.error ? ` (última: ${outcome.exhausted.error})` : ''}.`));
       return null;
     }
     return outcome?.claimed || null;
@@ -120,7 +120,7 @@ export class ExternalAuditRunner {
     if (doc.source.type === 'github') {
       source = { type: 'github', owner: doc.source.owner, repo: doc.source.repo, ref: doc.source.ref || null };
     } else {
-      const [zip] = await (await this.service.deps.bucket()).file(doc.source.storagePath).download();
+      const zip = await this.service.getBlob(doc.source.storagePath);
       if (createHash('sha256').update(zip).digest('hex') !== doc.source.sha256) return fail('o ZIP guardado não confere com o arquivo enviado.');
       source = { type: 'zip', zipBase64: zip.toString('base64'), fileName: doc.source.fileName };
     }
@@ -175,6 +175,21 @@ export class ExternalAuditRunner {
     return 'completed';
   }
 
+  private async workerHealthy(): Promise<boolean> {
+    try {
+      const response = await this.fetcher(`${this.deps.workerUrl.replace(/\/$/, '')}/health`, { signal: AbortSignal.timeout(10_000) });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Mensagem na conversa sem derrubar a fila se o banco falhar. */
+  private async say(doc: ExternalAuditDoc, text: string) {
+    try { await this.service.postMessage(doc, text); }
+    catch (error) { this.log({ auditId: doc.id, status: 'message_failed', message: error instanceof Error ? error.message : String(error) }); }
+  }
+
   /** Processa a fila em ordem até esvaziar ou acabar o tempo da execução. */
   async drain(deadline: number): Promise<number> {
     const runId = randomUUID();
@@ -184,16 +199,26 @@ export class ExternalAuditRunner {
       if (!next) break;
       const claimed = await this.claim(next.id, runId);
       if (!claimed) continue;
+      processed++;
       try {
         await this.process(claimed, deadline);
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'falha inesperada';
+        const message = (error instanceof Error ? error.message : 'falha inesperada').replace(/\s+/g, ' ').slice(0, 300);
         this.log({ auditId: claimed.id, status: 'error', message });
-        // Volta para a fila: a próxima execução tenta de novo (até 3 tentativas).
-        await this.service.ref(claimed.id).update({ status: 'queued', lease: null, updatedAt: this.service.now(),
-          error: `Tentativa ${claimed.attempts} interrompida: ${message.slice(0, 200)}` });
+        const healthy = await this.workerHealthy();
+        const retry = !healthy || /fetch failed|ECONN|socket|timeout|aborted|terminated/i.test(message);
+        const ref = this.service.ref(claimed.id);
+        if (retry && claimed.attempts < MAX_ATTEMPTS) {
+          await ref.update({ status: 'queued', lease: null, updatedAt: this.service.now(), error: `Tentativa ${claimed.attempts} interrompida: ${message}` });
+          await this.say(claimed, `⚠️ A tentativa ${claimed.attempts} foi interrompida: ${healthy ? message : 'o executor isolado caiu no meio do trabalho'}. ` +
+            (healthy ? 'Vou tentar de novo agora.' : 'O GitHub Actions monta um executor novo e tenta de novo em até 1 hora.'));
+        } else {
+          await ref.update({ status: 'failed', lease: null, updatedAt: this.service.now(), error: message });
+          await this.say(claimed, formatAuditFailed(claimed.label, `erro ao processar no Froc IA: ${message}`));
+        }
+        // Executor fora do ar: as próximas auditorias desta execução também falhariam.
+        if (!healthy) break;
       }
-      processed++;
     }
     return processed;
   }

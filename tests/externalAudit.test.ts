@@ -19,7 +19,6 @@ import {
   decodeZipUpload,
   ExternalAuditService,
   parseGithubRepoUrl,
-  type BucketLike,
   type DbLike,
   type ExternalAuditDoc,
 } from '../server/externalAudit/externalAuditService.js';
@@ -70,17 +69,6 @@ function memoryDb() {
   return { db, rows, reads: () => reads };
 }
 
-function memoryBucket() {
-  const files = new Map<string, Buffer>();
-  const bucket: BucketLike = {
-    file: (p: string) => ({
-      async save(data: Buffer) { files.set(p, Buffer.from(data)); },
-      async download() { if (!files.has(p)) throw new Error('missing'); return [files.get(p)!] as [Buffer]; },
-    }),
-  };
-  return { bucket, files };
-}
-
 /** GitHub falso: guarda as chamadas e responde como a API REST. */
 function fakeGithub(options: { existingPr?: boolean; refExists?: boolean; pulls?: any[] } = {}) {
   const calls: Array<{ method: string; path: string; body: any }> = [];
@@ -106,16 +94,15 @@ function fakeGithub(options: { existingPr?: boolean; refExists?: boolean; pulls?
 
 function makeService(github = fakeGithub(), ids: string[] = []) {
   const { db, rows, reads } = memoryDb();
-  const { bucket, files } = memoryBucket();
   let n = 0;
   let clock = 1_000_000;
   const service = new ExternalAuditService({
-    db, bucket: async () => bucket, dispatch: async () => ({ success: true, message: 'ok' }), now: () => (clock += 1000),
+    db, dispatch: async () => ({ success: true, message: 'ok' }), now: () => (clock += 1000),
     writeApi: async () => github.api, newId: () => ids[n++] || `auditid${String(n).padStart(4, '0')}`,
   });
   const messages = () => [...(rows.get('messages')?.entries() || [])].map(([id, m]) => ({ id, ...m }))
     .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id.localeCompare(b.id)));
-  return { service, db, rows, files, github, messages, reads };
+  return { service, db, rows, github, messages, reads };
 }
 
 const admin = { role: 'admin', uid: 'admin1', tenantId: 't1', conversationId: 'conv1', hasAttachments: false };
@@ -455,14 +442,32 @@ describe('auditoria externa: andamento ao vivo na conversa', () => {
     expect(await externalAuditReply(ctx.service, { ...admin, prompt: 'abra o PR' })).toMatch(/Abri o Pull Request #7/);
   });
 
-  it('assinatura falsa: tenta 3 vezes e avisa na conversa que parou', async () => {
+  it('assinatura falsa: para na hora e a conversa mostra o motivo real', async () => {
     const ctx = makeService();
     await externalAuditReply(ctx.service, { ...admin, prompt: 'audite https://github.com/dono/app' });
     const forged = (async () => new Response('{"status":"completed"}', { status: 200, headers: { 'x-frocia-worker-signature': `sha256=${'0'.repeat(64)}` } })) as typeof fetch;
     await new ExternalAuditRunner({ service: ctx.service, workerUrl: 'http://w', workerToken: 't', signingSecret: secret, fetch: forged, sleep: async () => undefined, log: () => undefined }).drain(Date.now() + 3600_000);
     const [doc] = [...ctx.rows.get('external_audits')!.values()] as ExternalAuditDoc[];
-    expect(doc).toMatchObject({ status: 'failed', attempts: 3 });
-    expect(ctx.messages().at(-1)!.content).toMatch(/parou/);
+    expect(doc).toMatchObject({ status: 'failed', attempts: 1 });
+    expect(ctx.messages().at(-1)!.content).toMatch(/parou:.*worker_signature_invalid/);
+  });
+
+  it('executor caiu no meio: avisa na conversa e deixa para a próxima execução, sem queimar as 3 tentativas', async () => {
+    const ctx = makeService();
+    await externalAuditReply(ctx.service, { ...admin, prompt: 'audite https://github.com/dono/app' });
+    const down = (async () => { throw new TypeError('fetch failed'); }) as typeof fetch;
+    const processed = await new ExternalAuditRunner({ service: ctx.service, workerUrl: 'http://w', workerToken: 't', signingSecret: secret, fetch: down, sleep: async () => undefined, log: () => undefined }).drain(Date.now() + 3600_000);
+    expect(processed).toBe(1);
+    const [doc] = [...ctx.rows.get('external_audits')!.values()] as ExternalAuditDoc[];
+    expect(doc).toMatchObject({ status: 'queued', attempts: 1 });
+    expect(ctx.messages().at(-1)!.content).toMatch(/executor isolado caiu.*até 1 hora/);
+  });
+
+  it('resultado e ZIP ficam no banco em pedaços e voltam íntegros', async () => {
+    const { service } = makeService();
+    const big = Buffer.from('x'.repeat(2_000_000) + 'fim');
+    const key = await service.putBlob('teste', big);
+    expect((await service.getBlob(key)).equals(big)).toBe(true);
   });
 
   it('mensagens de etapa só relatam o que veio do executor', () => {
