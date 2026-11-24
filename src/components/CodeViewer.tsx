@@ -92,6 +92,7 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({ site, onUpdateHtml }) =>
       <div className="flex-1 overflow-auto p-4 font-mono text-xs text-white/90 leading-relaxed custom-scrollbar bg-black/40">
         {isEditing ? (
           <textarea
+            aria-label="Editor de código HTML"
             value={editedCode}
             onChange={(e) => setEditedCode(e.target.value)}
             className="w-full h-full glass-input rounded-2xl p-4 text-pink-300 font-mono text-xs focus:outline-none resize-none leading-relaxed"
@@ -105,4 +106,3 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({ site, onUpdateHtml }) =>
     </div>
   );
 };
-
