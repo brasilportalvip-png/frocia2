@@ -244,7 +244,7 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     { severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma subtrai', evidence: 'a - b', recommendation: 'usar a + b' },
     { severity: 'alta', category: 'seguranca', file: 'src/recibo.js', line: 2, title: 'Recibo inseguro', evidence: 'window.open', recommendation: 'trocar' },
   ];
-  type Opts = { fixContent?: string; review?: 'aprovar' | 'rejeitar'; browserAfterError?: string; externalReviewer?: boolean; proofWrong?: boolean; proofNeverFinishes?: boolean; proofTypeError?: boolean; deadDuplicate?: boolean };
+  type Opts = { fixContent?: string; review?: 'aprovar' | 'rejeitar'; browserAfterError?: string; externalReviewer?: boolean; proofWrong?: boolean; proofNeverFinishes?: boolean; proofTypeError?: boolean; deadDuplicate?: boolean; envDb?: boolean };
   function deps(options: Opts = {}) {
     const calls: any[] = []; const events: any[] = []; const prompts: any[] = []; const toolCalls: string[] = [];
     const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
@@ -264,6 +264,13 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
       if (args[1] === 'typecheck') {
         const bad = options.proofTypeError && read('tests/froc-prova-a01.test.js');
         return result(!bad, bad ? "tests/froc-prova-a01.test.js(1,7): error TS2304: Cannot find name 'soma'." : '');
+      }
+      if (args[1] === 'test' && options.envDb) {
+        // Projeto cujo teste precisa de um PostgreSQL que o executor não tem (saída real do node --test, formato spec).
+        const db = "✖ 200 AI Agents financial approval lock (5.1ms)\n  Error: connect ECONNREFUSED 127.0.0.1:5432\n    errno: -111,\n    code: 'ECONNREFUSED',\n    port: 5432\n";
+        const broken = proofFails() ? '✖ A01: soma soma (1.2ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n' : '';
+        const lock = lockFails() ? '✖ A01 trava: soma de positivos (1ms)\n  AssertionError [ERR_ASSERTION]: expected\n' : '';
+        return result(false, `✔ pricing ok (0.8ms)\n${db}${broken}${lock}ℹ tests 3\nℹ fail 1`);
       }
       if (args[1] === 'test') return result(!proofFails() && !lockFails(), proofFails() ? 'FAIL tests/froc-prova-a01.test.js > A01: soma soma' : '');
       if (args[1] === 'build') return result(read('src/build.txt').startsWith('ok'));
@@ -340,6 +347,32 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
     expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('conferi o teste sozinho: ele não falhou pelo defeito (ou falhou por erro de carregamento)');
+  });
+
+  it('teste que só falha por falta de banco no executor (Froc-Rota-Turismo): não mexe nele, prova e corrige o resto', async () => {
+    const { events, deps: d } = deps({ envDb: true });
+    const result = await runExternalAudit(request(), d);
+    expect(events.find(e => e.type === 'checks_before').environmentTests).toEqual(['200 AI Agents financial approval lock']);
+    expect(events.filter(e => e.type === 'round' && !e.accepted && /não resolveu|regras do dono/.test(e.message))).toEqual([]); // não tenta "consertar" o ambiente
+    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
+    expect(result.files.map((f: any) => f.path)).toContain('src/soma.js');
+    expect(result.files.find((f: any) => f.path === 'src/soma.js').content).toContain('a + b');
+    expect(result.notes.join(' ')).toMatch(/só falham por falta de um serviço no executor.*200 AI Agents/);
+    // Na conversa: aparece como teste de ambiente, não como "falhou"
+    const before = formatAuditEvent(events.find(e => e.type === 'checks_before'))!;
+    expect(before).toContain('✅ passou, menos o(s) teste(s) que precisam de um serviço que o executor não tem (ex.: banco): 200 AI Agents financial approval lock');
+    expect(before).toContain('Tudo passou.');
+    expect(before).not.toContain('❌');
+    const accepted = formatAuditEvent(events.find(e => e.type === 'round' && e.accepted))!;
+    expect(accepted).not.toContain('❌');
+    // package.json compacto continua compacto
+    expect(addTestScript('{"name":"d","scripts":{"dev":"x"}}', 'node --test')).toBe('{"name":"d","scripts":{"test": "node --test","dev":"x"}}');
+  });
+
+  it('com teste de ambiente falhando, correção que quebra OUTRO teste continua sendo desfeita', async () => {
+    const { deps: d } = deps({ envDb: true, fixContent: 'export const soma = (a, b) => Math.abs(a + b);\n' });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
   });
 
   it('teste-prova que não compila na checagem de tipos não conta como prova', async () => {
