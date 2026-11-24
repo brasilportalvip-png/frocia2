@@ -159,7 +159,7 @@ export function auditProgressText(audit: ExternalAuditDoc, now: number): string 
   }
   return `A auditoria de **${audit.label}** está rodando (pedida ${since}). ` +
     (audit.messageCount ? `Já escrevi ${audit.messageCount} atualização(ões) acima; ` : 'O executor já pegou o pedido; ') +
-    'as próximas etapas aparecem aqui sozinhas. Instalar, testar e corrigir um projeto inteiro costuma levar de 10 a 40 minutos.';
+    'as próximas etapas aparecem aqui sozinhas. Instalar, testar e corrigir um projeto inteiro costuma levar de 20 a 90 minutos (projetos grandes podem passar disso; o limite é de 3 horas).';
 }
 
 export interface ActionsRun { id: number; status: string; conclusion: string | null; event: string; createdAt: string; url: string; failedStep?: string | null }

@@ -622,7 +622,7 @@ describe('auditoria externa: integração no site', () => {
 
   it('workflow roda o projeto no executor trancado e nunca entrega segredos ao projeto', () => {
     const workflow = read('.github/workflows/external-audit.yml');
-    for (const piece of ['--read-only', '--cap-drop ALL', 'no-new-privileges', 'worker-egress-firewall.sh up frocia-audit-worker', 'verify-worker-egress.sh frocia-audit-worker', 'timeout-minutes: 75'])
+    for (const piece of ['--read-only', '--cap-drop ALL', 'no-new-privileges', 'worker-egress-firewall.sh up frocia-audit-worker', 'verify-worker-egress.sh frocia-audit-worker', 'timeout-minutes: 225'])
       expect(workflow).toContain(piece);
     // A credencial do GitHub fica no passo do runner, nunca no container do executor.
     const workerStep = workflow.slice(workflow.indexOf('- name: Iniciar executor'), workflow.indexOf('- name: Conferir binarios'));

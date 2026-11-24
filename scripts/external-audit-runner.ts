@@ -29,7 +29,7 @@ if (process.argv.includes('--check')) {
     console.error('SELF_EVOLUTION_WORKER_TOKEN e SELF_EVOLUTION_WORKER_SIGNING_SECRET são obrigatórios.');
     process.exit(1);
   }
-  const processed = await runner.drain(Date.now() + 70 * 60_000);
+  const processed = await runner.drain(Date.now() + 210 * 60_000);
   console.log('Auditorias processadas:', processed);
 } else {
   console.error('Use --check ou --run.');

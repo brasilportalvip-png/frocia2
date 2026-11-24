@@ -27,7 +27,7 @@ export interface ExternalAuditRunnerDeps {
   ciWaitMs?: number;
 }
 
-const LEASE_MS = 55 * 60_000;
+const LEASE_MS = 190 * 60_000;
 const MAX_WORKER_RESPONSE = 48 * 1024 * 1024;
 
 export function isClaimable(doc: ExternalAuditDoc, now: number): boolean {
