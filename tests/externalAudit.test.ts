@@ -24,6 +24,7 @@ import {
 import { addTestsToScript, failingFindingIds, testConvention } from '../worker/external-audit-quality.mjs';
 import { compactHistory, provesDefect, runAgent, singleTestCommand } from '../worker/external-audit-agent.mjs';
 import { run } from '../worker/sandbox-process.mjs';
+import { newBrowserErrors, normalizeBrowserError } from '../worker/external-audit-browser.mjs';
 import {
   decodeZipUpload,
   ExternalAuditService,
@@ -402,6 +403,17 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     expect(plan.notes.join(' ')).toMatch(/--legacy-peer-deps/);
     await runAllChecks(runner as any, '/r', plan, { cleanup: async () => 0 });
     expect(calls.filter(c => c.startsWith('npm install')).at(-1)).toContain('--legacy-peer-deps'); // as próximas já instalam assim
+  });
+
+  it('navegador: erro que só muda a porta/hash do build não é "erro novo" (Froc-Rota-Turismo)', () => {
+    const page = (path: string, errors: string[]) => ({ path, errors });
+    const ws = (port: number) => `console: WebSocket connection to 'ws://127.0.0.1:${port}/ws' failed: Error during WebSocket handshake: Unexpected response code: 200`;
+    const before = { applicable: true, pages: [page('/', [ws(41231), 'pageerror: TypeError: x is undefined at http://127.0.0.1:41231/assets/index-B7xQ2kLm.js:12:345']), page('/sitemap.xml', ['console: 404'])] };
+    const after = { applicable: true, pages: [page('/', [ws(38907), 'pageerror: TypeError: x is undefined at http://127.0.0.1:38907/assets/index-Dk91PqZz.js:14:20']), page('/sitemap.xml', ['console: 404'])] };
+    expect(newBrowserErrors(before, after)).toEqual([]);
+    const broke = { applicable: true, pages: [page('/', [ws(35489), 'pageerror: ReferenceError: soma is not defined'])] };
+    expect(newBrowserErrors(before, broke)).toEqual([{ path: '/', error: 'pageerror: ReferenceError: soma is not defined' }]);
+    expect(normalizeBrowserError(ws(1))).toBe(normalizeBrowserError(ws(65000)));
   });
 
   it('teste-prova fora do que o "npm test" roda não conta (ex.: gravado em e2e/)', () => {
