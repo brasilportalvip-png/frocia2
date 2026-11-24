@@ -1,5 +1,6 @@
 import { CreditWalletService } from '../services/creditWalletService.js';
 import { SelfSiteChatControlService } from './selfSiteChatControlService.js';
+import { ExternalAuditChatService } from '../externalAudit/externalAuditChatService.js';
 import { SafetyService } from './safetyService.js';
 import { AIRequestOrchestrator } from './requestOrchestrator.js';
 import { ContextBuilder } from './contextBuilder.js';
@@ -182,7 +183,8 @@ export class AIExecutionService {
       }
     }
 
-    const operational = await SelfSiteChatControlService.respond({ ...params, prompt: sanitizedPrompt }, correlationId);
+    const operational = await ExternalAuditChatService.respond({ ...params, prompt: sanitizedPrompt }) ||
+      await SelfSiteChatControlService.respond({ ...params, prompt: sanitizedPrompt }, correlationId);
     if (operational) return operational;
 
     const artifactMemories =

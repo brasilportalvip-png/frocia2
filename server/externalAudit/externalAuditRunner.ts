@@ -1,0 +1,200 @@
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  branchFor,
+  EXTERNAL_AUDITS,
+  MAX_ATTEMPTS,
+  type ExternalAuditDoc,
+  type ExternalAuditService,
+} from './externalAuditService.js';
+import { formatAuditEvent, formatAuditFailed, formatAuditFinished } from './externalAuditMessages.js';
+
+/**
+ * Lado do GitHub Actions: lê a fila `external_audits`, entrega cada pedido ao
+ * executor isolado (http://127.0.0.1:8080), escreve o andamento na conversa,
+ * guarda as correções e abre o Pull Request. Toda resposta do executor é
+ * conferida pela assinatura HMAC.
+ */
+export interface ExternalAuditRunnerDeps {
+  service: ExternalAuditService;
+  workerUrl: string;
+  workerToken: string;
+  signingSecret: string;
+  fetch?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (line: Record<string, unknown>) => void;
+  pollMs?: number;
+}
+
+const LEASE_MS = 55 * 60_000;
+const MAX_WORKER_RESPONSE = 48 * 1024 * 1024;
+
+export function isClaimable(doc: ExternalAuditDoc, now: number): boolean {
+  if (doc.status === 'queued') return true;
+  return doc.status === 'running' && (!doc.lease || doc.lease.expires < now);
+}
+
+export function verifyWorkerSignature(raw: string, header: string | null, secret: string): boolean {
+  const supplied = Buffer.from(header || '');
+  const expected = Buffer.from(`sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`);
+  return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
+
+export class ExternalAuditRunner {
+  private readonly fetcher: typeof fetch;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly log: (line: Record<string, unknown>) => void;
+  constructor(private readonly deps: ExternalAuditRunnerDeps) {
+    this.fetcher = deps.fetch || fetch;
+    this.sleep = deps.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    this.log = deps.log || (line => console.log(JSON.stringify(line)));
+  }
+
+  private get service() { return this.deps.service; }
+  private get db() { return this.deps.service.deps.db; }
+
+  async pending(): Promise<ExternalAuditDoc[]> {
+    const snap = await this.db.collection(EXTERNAL_AUDITS).where('status', 'in', ['queued', 'running']).limit(25).get();
+    const now = this.service.now();
+    return snap.docs.map(d => d.data() as ExternalAuditDoc).filter(d => isClaimable(d, now)).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** Reserva o pedido em transação para que duas execuções nunca peguem o mesmo. */
+  async claim(id: string, runId: string): Promise<ExternalAuditDoc | null> {
+    const ref = this.service.ref(id);
+    type ClaimOutcome = { exhausted: ExternalAuditDoc; claimed?: undefined } | { claimed: ExternalAuditDoc; exhausted?: undefined } | null;
+    const outcome = await this.db.runTransaction<ClaimOutcome>(async tx => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return null;
+      const doc = snap.data() as ExternalAuditDoc;
+      const now = this.service.now();
+      if (!isClaimable(doc, now)) return null;
+      if (doc.attempts >= MAX_ATTEMPTS) {
+        tx.update(ref, { status: 'failed', lease: null, updatedAt: now, error: 'O executor falhou em 3 tentativas seguidas.' });
+        return { exhausted: doc };
+      }
+      const update = { status: 'running', attempts: doc.attempts + 1, lease: { runId, expires: now + LEASE_MS }, updatedAt: now, error: null };
+      tx.update(ref, update);
+      return { claimed: { ...doc, ...update } as ExternalAuditDoc };
+    });
+    if (outcome?.exhausted) {
+      await this.service.postMessage(outcome.exhausted, formatAuditFailed(outcome.exhausted.label, 'o executor falhou em 3 tentativas seguidas.'));
+      return null;
+    }
+    return outcome?.claimed || null;
+  }
+
+  private async call(path: string, body?: unknown): Promise<{ status: number; payload: any }> {
+    const response = await this.fetcher(`${this.deps.workerUrl.replace(/\/$/, '')}${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: { Authorization: `Bearer ${this.deps.workerToken}`, 'Content-Type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const raw = await response.text();
+    if (raw.length > MAX_WORKER_RESPONSE) throw new Error('worker_response_too_large');
+    if (!verifyWorkerSignature(raw, response.headers.get('x-frocia-worker-signature'), this.deps.signingSecret)) throw new Error('worker_signature_invalid');
+    return { status: response.status, payload: JSON.parse(raw) };
+  }
+
+  /** Publica na conversa os eventos novos do executor (cada etapa uma vez só). */
+  private async postEvents(doc: ExternalAuditDoc, events: unknown, posted: { count: number }) {
+    const list = Array.isArray(events) ? events : [];
+    while (posted.count < list.length) {
+      const text = formatAuditEvent(list[posted.count]);
+      posted.count++;
+      if (text) await this.service.postMessage(doc, text);
+      await this.service.ref(doc.id).update({ eventsPosted: posted.count, lease: { runId: doc.lease?.runId || 'runner', expires: this.service.now() + LEASE_MS } });
+    }
+  }
+
+  async process(doc: ExternalAuditDoc, deadline: number): Promise<ExternalAuditDoc['status']> {
+    const ref = this.service.ref(doc.id);
+    const nonce = randomUUID();
+    const fail = async (message: string) => {
+      await ref.update({ status: 'failed', lease: null, error: message.slice(0, 500), updatedAt: this.service.now() });
+      await this.service.postMessage(doc, formatAuditFailed(doc.label, message));
+      this.log({ auditId: doc.id, status: 'failed', message });
+      return 'failed' as const;
+    };
+    let source: Record<string, unknown>;
+    if (doc.source.type === 'github') {
+      source = { type: 'github', owner: doc.source.owner, repo: doc.source.repo, ref: doc.source.ref || null };
+    } else {
+      const [zip] = await (await this.service.deps.bucket()).file(doc.source.storagePath).download();
+      if (createHash('sha256').update(zip).digest('hex') !== doc.source.sha256) return fail('o ZIP guardado não confere com o arquivo enviado.');
+      source = { type: 'zip', zipBase64: zip.toString('base64'), fileName: doc.source.fileName };
+    }
+
+    let started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source });
+    while (started.status === 429 && this.service.now() < deadline - 60_000) {
+      await this.sleep(15_000);
+      started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source });
+    }
+    if (started.status >= 400 || !started.payload.jobId) return fail(started.payload.message || 'o executor recusou o pedido.');
+    if (started.payload.nonce !== nonce || started.payload.auditId !== doc.id) return fail('a resposta do executor não corresponde ao pedido.');
+    const jobId = String(started.payload.jobId);
+    // Numa nova tentativa, não repete na conversa etapas que já foram contadas.
+    const posted = { count: 0 };
+    const alreadyPosted = doc.eventsPosted || 0;
+    let payload = started.payload;
+    for (;;) {
+      const events = Array.isArray(payload.events) ? payload.events : [];
+      if (posted.count < alreadyPosted) posted.count = Math.min(alreadyPosted, events.length);
+      await this.postEvents(doc, events, posted);
+      if (payload.status !== 'running') break;
+      if (this.service.now() > deadline) return fail('a auditoria não terminou dentro do tempo desta execução.');
+      await this.sleep(this.deps.pollMs ?? 8_000);
+      const polled = await this.call(`/audit/jobs/${encodeURIComponent(jobId)}`);
+      if (polled.status === 404) return fail('o executor foi reiniciado e perdeu a auditoria.');
+      payload = polled.payload;
+      if (payload.nonce !== nonce || payload.auditId !== doc.id) return fail('a resposta do executor não corresponde ao pedido.');
+    }
+    if (payload.status !== 'completed') return fail(String(payload.message || 'o executor não concluiu a auditoria.'));
+
+    const files = Array.isArray(payload.files) ? payload.files.filter((f: any) => typeof f?.path === 'string' && typeof f?.content === 'string') : [];
+    const branch = branchFor(doc.id);
+    const resultPath = await this.service.saveResult(doc, { files, report: String(payload.report || ''), commitMessage: String(payload.commitMessage || 'fix: correcoes da auditoria Froc IA') });
+    const result: NonNullable<ExternalAuditDoc['result']> = {
+      summary: String(payload.summary || '').slice(0, 2000),
+      findingsCount: Array.isArray(payload.findings) ? payload.findings.length : 0,
+      bySeverity: payload.bySeverity || {},
+      changedFiles: files.map((f: any) => String(f.path)).slice(0, 200),
+      verified: payload.verified === true,
+      checksAfter: Array.isArray(payload.checksAfter) ? payload.checksAfter.map(({ excerpt, ...rest }: any) => rest) : [],
+      baseSha: typeof payload.baseSha === 'string' && /^[a-f0-9]{40}$/.test(payload.baseSha) ? payload.baseSha : null,
+      branch, resultPath,
+    };
+    await ref.update({ status: 'completed', lease: null, result, error: null, updatedAt: this.service.now() });
+    const completed = { ...doc, status: 'completed', result } as ExternalAuditDoc;
+    const pr = result.changedFiles.length ? await this.service.openPullRequest(completed) : null;
+    await this.service.postMessage(completed, formatAuditFinished({
+      label: doc.label, prUrl: pr?.url || null, prNumber: pr?.number || null, changedFiles: result.changedFiles,
+      verified: result.verified, checksAfter: result.checksAfter as any, findingsCount: result.findingsCount, prError: pr?.error,
+    }));
+    this.log({ auditId: doc.id, status: 'completed', findings: result.findingsCount, changedFiles: result.changedFiles.length, pr: pr?.url || null });
+    return 'completed';
+  }
+
+  /** Processa a fila em ordem até esvaziar ou acabar o tempo da execução. */
+  async drain(deadline: number): Promise<number> {
+    const runId = randomUUID();
+    let processed = 0;
+    while (this.service.now() < deadline - 5 * 60_000) {
+      const [next] = await this.pending();
+      if (!next) break;
+      const claimed = await this.claim(next.id, runId);
+      if (!claimed) continue;
+      try {
+        await this.process(claimed, deadline);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'falha inesperada';
+        this.log({ auditId: claimed.id, status: 'error', message });
+        // Volta para a fila: a próxima execução tenta de novo (até 3 tentativas).
+        await this.service.ref(claimed.id).update({ status: 'queued', lease: null, updatedAt: this.service.now(),
+          error: `Tentativa ${claimed.attempts} interrompida: ${message.slice(0, 200)}` });
+      }
+      processed++;
+    }
+    return processed;
+  }
+}

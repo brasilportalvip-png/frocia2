@@ -341,6 +341,36 @@ const fetchConversations = async () => {
     }
   };
 
+  // Auditoria de projetos pela conversa (administrador): o executor escreve o andamento
+  // como mensagens do Froc IA; enquanto houver auditoria andando, a conversa se atualiza sozinha.
+  const auditLiveVersionRef = useRef('');
+  useEffect(() => {
+    if (!isAdmin || !currentConversationId || isGenerating) return undefined;
+    const convId = currentConversationId;
+    let cancelled = false;
+    let timer: number | undefined;
+    const tick = async (first: boolean) => {
+      try {
+        const live = await apiClient<{ active: boolean; version: string }>(
+          `/api/admin/external-audits/live?conversationId=${encodeURIComponent(convId)}`
+        );
+        if (cancelled || currentConversationIdRef.current !== convId) return;
+        const changed = !first && live.version !== auditLiveVersionRef.current;
+        auditLiveVersionRef.current = live.version;
+        if (changed) await loadMessagesForConversation(convId);
+        if (live.active && !cancelled) timer = window.setTimeout(() => void tick(false), 8000);
+      } catch {
+        // Falha passageira durante uma auditoria: tenta de novo; sem auditoria conhecida, não insiste.
+        if (!cancelled && !first) timer = window.setTimeout(() => void tick(false), 20000);
+      }
+    };
+    void tick(true);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [isAdmin, currentConversationId, isGenerating]);
+
   // Fallback user object for components expecting UserProfile
   const currentUser: UserProfile = authUser || {
     id: 'guest',

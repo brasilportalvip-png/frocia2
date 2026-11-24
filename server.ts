@@ -77,6 +77,7 @@ import { githubAppRouter } from './server/routes/githubAppRoutes.js';
 import { speechRouter } from './server/routes/speechRoutes.js';
 import { siteCommandRouter } from './server/routes/siteCommandRoutes.js';
 import { codeWorkspaceRouter } from './server/routes/codeWorkspaceRoutes.js';
+import { externalAuditRouter } from './server/routes/externalAuditRoutes.js';
 import { AIExecutionService } from './server/ai/aiExecutionService.js';
 
 
@@ -171,6 +172,8 @@ export async function createApp() {
   );
   // Projeto em ZIP aberto no editor: até ~3,3 MB de arquivo (4,6 MB em base64).
   app.use('/api/imports/zip-site', express.json({ limit: '5mb' }));
+  // Auditoria pela conversa: ZIP de até 3,3 MB (4,4 MB em base64).
+  app.use('/api/admin/external-audits/zip', express.json({ limit: '5mb' }));
   // Criador de sites: o projeto inteiro vai junto em cada pedido (até ~850 mil caracteres).
   app.use(['/api/forja/build/stream', '/api/forja/preview/bundle', '/api/forja/projects'], express.json({ limit: '4mb' }));
   // Modo Engenharia de Código: as alterações acumuladas vão junto em cada pedido (até ~1,5 milhão de caracteres).
@@ -198,6 +201,7 @@ export async function createApp() {
   app.use('/api/admin/observability', observabilityRouter);
   app.use('/api/admin/self-evolution', selfEvolutionRouter);
   app.use('/api/admin/feature-flags', featureFlagRouter);
+  app.use('/api/admin/external-audits', externalAuditRouter);
   app.use('/api/admin/disaster-recovery', portableRecoveryRouter);
   app.use('/api/admin/releases', releaseGovernanceRouter);
   app.use('/api/admin/security/incidents', securityIncidentRouter);
