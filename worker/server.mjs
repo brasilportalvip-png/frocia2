@@ -54,10 +54,28 @@ function sendSigned(res, payload, status = 200) {
   return res.status(status).send(raw);
 }
 registerProfessionalFactory(app, authenticate, sendSigned, chromium, AxeBuilder);
+let auditModelSession;
 registerExternalAudit(app, authenticate, sendSigned, {
   // A chave fica so neste processo; o projeto auditado roda como usuario 10001 sem ambiente herdado.
   generateContent: request => new GoogleGenAI({ apiKey: required('GEMINI_API_KEY') }).models.generateContent(request),
   model: () => process.env.ENGINEERING_MODEL || 'gemini-3.8-flash',
+  // Erro do provedor: troca para outro modelo disponivel (mesma regra do agente de engenharia).
+  nextModel: async (current, error) => {
+    auditModelSession ||= createEngineeringModelSession({
+      preferred: current,
+      fallbacks: process.env.ENGINEERING_FALLBACK_MODELS || '',
+      listModels: async () => {
+        const rows = [];
+        const pager = await new GoogleGenAI({ apiKey: required('GEMINI_API_KEY') }).models.list({ config: { pageSize: 100,
+          httpOptions: { timeout: 10_000, retryOptions: { attempts: 1 } } } });
+        for await (const model of pager) { rows.push(model); if (rows.length >= 100) break; }
+        return rows;
+      },
+      onDiagnostic: diagnostic => console.log('[external-audit:model]', JSON.stringify(diagnostic)),
+    });
+    return auditModelSession.next({ stage: 'generation', summary: 'generator_provider_error', providerStatus: Number.isInteger(error?.status) ? error.status : null });
+  },
+  onDiagnostic: diagnostic => console.log('[external-audit]', JSON.stringify(diagnostic)),
 });
 
 async function mustRun(id, command, args, display, cwd, timeout = 10 * 60_000) {

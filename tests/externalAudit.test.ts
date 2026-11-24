@@ -11,6 +11,8 @@ import {
   runExternalAudit,
   validateAuditRequest,
   validateFindings,
+  requestFindings,
+  auditErrorMessage,
 } from '../worker/external-audit.mjs';
 import { run } from '../worker/sandbox-process.mjs';
 import {
@@ -172,6 +174,38 @@ describe('auditoria externa: executor isolado', () => {
     ] }, known);
     expect(out.findings.map((f: any) => [f.severity, f.file])).toEqual([['critica', null], ['baixa', 'src/a.ts']]);
     expect(pathsFromDiagnostics('src/a.ts(3,1): error TS2322\n at ./src/a.ts:9', known)).toEqual(['src/a.ts']);
+  });
+});
+
+describe('auditoria externa: IA de achados resiliente', () => {
+  const known = new Set(['src/a.ts']);
+  const input = { task: 't', files: [{ path: 'src/a.ts', content: 'a'.repeat(1000) }, { path: 'src/b.ts', content: 'b'.repeat(1000) }] };
+  const ok = { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify({ summary: 's', findings: [{ severity: 'alta', category: 'bug', file: 'src/a.ts', title: 't', evidence: 'e', recommendation: 'r' }] }) };
+
+  it('tenta de novo com contexto menor, troca de modelo em erro do provedor e conclui', async () => {
+    const seen: any[] = []; const switched: string[] = [];
+    const answers: Array<() => any> = [
+      () => { const e: any = new Error('The operation was aborted due to timeout'); e.name = 'TimeoutError'; throw e; },
+      () => ({ candidates: [{ finishReason: 'MAX_TOKENS' }], text: '{"summary":' }),
+      () => ({ ...ok, text: '```json\n' + ok.text + '\n```' }),
+    ];
+    const result = await requestFindings({
+      generateContent: async (req: any) => { seen.push({ model: req.model, files: JSON.parse(req.contents[0].text).files.length }); return answers[seen.length - 1](); },
+      model: 'gemini-a', nextModel: async (current: string) => { switched.push(current); return 'gemini-b'; }, input, known, wait: async () => undefined,
+    });
+    expect(result.findings).toHaveLength(1);
+    expect(seen.map(s => s.model)).toEqual(['gemini-a', 'gemini-b', 'gemini-b']);
+    expect(seen.map(s => s.files)).toEqual([2, 1, 1]);
+    expect(switched).toEqual(['gemini-a']);
+  });
+
+  it('se todas falharem, a conversa recebe o motivo de cada tentativa', async () => {
+    const fail = async () => { const e: any = new Error('quota'); e.status = 429; throw e; };
+    let error: any;
+    try { await requestFindings({ generateContent: fail, model: 'm', input, known, wait: async () => undefined }); } catch (e) { error = e; }
+    expect(error.reasons).toEqual(['1) limite de uso do Gemini (HTTP 429)', '2) limite de uso do Gemini (HTTP 429)', '3) limite de uso do Gemini (HTTP 429)', '4) limite de uso do Gemini (HTTP 429)']);
+    expect(auditErrorMessage(error)).toMatch(/4 tentativas \(1\) limite de uso do Gemini \(HTTP 429\)/);
+    expect(auditErrorMessage(error)).not.toContain('quota');
   });
 });
 
