@@ -37,7 +37,29 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
       if (!findings.length) return `🔍 ${event.summary || ''}\n\nNão achei defeitos com evidência suficiente para corrigir.`;
       const top = findings.slice(0, 12).map(f => `- ${SEVERITY[f.severity]} · ${f.title}${f.file ? ` — \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}`);
       const more = findings.length > 12 ? `\n- …e mais ${findings.length - 12} (todos vão na descrição do Pull Request).` : '';
-      return `🔍 **Achei ${findings.length} problema(s):**\n${top.join('\n')}${more}\n\n${event.summary || ''}\n\nComeçando as correções.`;
+      return `🔍 **Achei ${findings.length} problema(s):**\n${top.join('\n')}${more}\n\n${event.summary || ''}\n\nAgora vou provar cada um com teste antes de corrigir.`;
+    }
+    case 'proof_start': {
+      const list = (event.findings || []) as AuditFindingSummary[];
+      return `🧪 **Antes de mexer no código, vou provar cada defeito com um teste** (o teste tem que falhar agora e passar depois da correção). Se não der para provar, eu não mexo: deixo para a sua decisão.\nTestando: ${list.map(f => `${f.id} ${f.title}`).join('; ')}.`;
+    }
+    case 'proof': {
+      const proven = (event.proven || []) as AuditFindingSummary[];
+      const unproven = (event.unproven || []) as AuditFindingSummary[];
+      return [
+        `🔬 **Resultado das provas:** ${proven.length} defeito(s) comprovado(s) por teste, ${unproven.length} não comprovado(s).`,
+        ...proven.map(f => `- ✅ ${f.id} ${f.title} — o teste falhou como esperado: é defeito de verdade`),
+        ...unproven.map(f => `- ⏸️ ${f.id} ${f.title} — não consegui provar; **não vou mexer** (fica para sua decisão)`),
+      ].join('\n');
+    }
+    case 'review': {
+      const approved = (event.approved || []) as string[];
+      const rejected = (event.rejected || []) as Array<{ path: string; reason: string }>;
+      return [
+        `👀 **Revisor independente** (outra IA, que procura mudança de comportamento e de regra de negócio): ${approved.length} arquivo(s) aprovado(s), ${rejected.length} rejeitado(s).`,
+        ...approved.map(p => `- ✅ \`${p}\``),
+        ...rejected.map(r => `- ❌ \`${r.path}\` — ${r.reason} (desfeito)`),
+      ].join('\n');
     }
     case 'round': {
       const files = Array.isArray(event.files) && event.files.length ? ` Arquivos: ${event.files.slice(0, 10).map((f: string) => `\`${f}\``).join(', ')}.` : '';
@@ -68,23 +90,32 @@ export function formatAuditStarted(label: string, dispatchOk: boolean, dispatchM
 export function formatAuditFinished(input: {
   label: string; prUrl: string | null; prNumber: number | null; changedFiles: string[]; verified: boolean;
   checksAfter: AuditCheckSummary[]; findingsCount: number; prError?: string | null;
+  proven?: AuditFindingSummary[]; undecided?: Array<AuditFindingSummary & { reason: string }>;
 }): string {
+  const decide = (input.undecided || []).length
+    ? `\n\n**Precisa da sua decisão (não mexi):**\n${(input.undecided || []).slice(0, 15).map(f => `- ${f.id} ${f.title}${f.file ? ` — \`${f.file}\`` : ''}: ${f.reason}`).join('\n')}`
+    : '';
+  const provenText = (input.proven || []).length
+    ? `\n\n**Corrigido e provado:**\n${(input.proven || []).map(f => `- ${f.id} ${f.title}${f.file ? ` — \`${f.file}\`` : ''}`).join('\n')}`
+    : '';
   if (!input.changedFiles.length) {
-    return `✅ **Auditoria de ${input.label} concluída.** Nenhuma correção automática passou nas verificações, então não abri Pull Request. Os ${input.findingsCount} achado(s) estão listados acima para correção manual.`;
+    return `✅ **Auditoria de ${input.label} concluída.** Nenhuma correção passou pela prova, pelos testes e pelo revisor, então não abri Pull Request (não mexi em nada).${decide}`;
   }
   const tested = input.verified
-    ? `Testado no executor isolado depois das correções:\n${input.checksAfter.map(checkLine).join('\n')}`
+    ? `Cada correção tem teste-prova (falhava antes, passa depois) e foi aprovada pelo revisor independente. Testado no executor isolado depois das correções:\n${input.checksAfter.map(checkLine).join('\n')}`
     : 'Este projeto não tem testes automáticos que eu consiga rodar: **revise o PR com atenção** antes do merge.';
   if (!input.prUrl) {
-    return `⚠️ **Auditoria de ${input.label} concluída, mas não consegui abrir o Pull Request:** ${input.prError || 'erro desconhecido'}\n\nAs correções (${input.changedFiles.length} arquivo(s)) estão guardadas. Quando resolver o acesso, diga **"abra o PR"** que eu abro.\n\n${tested}`;
+    return `⚠️ **Auditoria de ${input.label} concluída, mas não consegui abrir o Pull Request:** ${input.prError || 'erro desconhecido'}\n\nAs correções (${input.changedFiles.length} arquivo(s)) estão guardadas. Quando resolver o acesso, diga **"abra o PR"** que eu abro.${provenText}\n\n${tested}${decide}`;
   }
   return [
     `✅ **Pronto. Abri o Pull Request #${input.prNumber}:** ${input.prUrl}`,
     '',
     `- ${input.changedFiles.length} arquivo(s) corrigido(s): ${input.changedFiles.slice(0, 12).map(f => `\`${f}\``).join(', ')}${input.changedFiles.length > 12 ? '…' : ''}`,
     `- ${input.findingsCount} achado(s) com evidência na descrição do PR`,
+    provenText.trim(),
     '',
     tested,
+    decide.trim(),
     '',
     'Confira no GitHub, clique em **Merge** e me diga **"merge ok"** que eu confirmo.',
   ].join('\n');

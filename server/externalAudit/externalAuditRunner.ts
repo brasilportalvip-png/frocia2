@@ -170,6 +170,7 @@ export class ExternalAuditRunner {
     await this.service.postMessage(completed, formatAuditFinished({
       label: doc.label, prUrl: pr?.url || null, prNumber: pr?.number || null, changedFiles: result.changedFiles,
       verified: result.verified, checksAfter: result.checksAfter as any, findingsCount: result.findingsCount, prError: pr?.error,
+      proven: Array.isArray(payload.proven) ? payload.proven.slice(0, 20) : [], undecided: Array.isArray(payload.undecided) ? payload.undecided.slice(0, 40) : [],
     }));
     this.log({ auditId: doc.id, status: 'completed', findings: result.findingsCount, changedFiles: result.changedFiles.length, pr: pr?.url || null });
     return 'completed';

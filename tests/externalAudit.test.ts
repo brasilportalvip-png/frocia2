@@ -14,6 +14,7 @@ import {
   requestFindings,
   auditErrorMessage,
 } from '../worker/external-audit.mjs';
+import { addTestsToScript, failingFindingIds, testConvention } from '../worker/external-audit-quality.mjs';
 import { run } from '../worker/sandbox-process.mjs';
 import {
   decodeZipUpload,
@@ -215,60 +216,84 @@ describe('auditoria externa: IA de achados resiliente', () => {
   });
 });
 
-describe('auditoria externa: ciclo completo no executor', () => {
-  // Projeto real em ZIP; git roda de verdade. "npm" é simulado: o teste passa só quando a soma está certa.
+describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir, revisar)', () => {
+  // Projeto real em ZIP; git roda de verdade. "npm" é simulado: o teste-prova da soma falha enquanto a soma subtrai.
   const project = () => createZip([
     { path: 'demo/package.json', content: JSON.stringify({ name: 'demo', scripts: { test: 'vitest run', build: 'vite build' } }) },
     { path: 'demo/package-lock.json', content: '{"lockfileVersion":3}' },
     { path: 'demo/src/soma.js', content: 'export const soma = (a, b) => a - b;\n' },
+    { path: 'demo/src/recibo.js', content: '// window.open de propósito: o recibo precisa da janela\nexport const abre = () => 1;\n' },
     { path: 'demo/src/build.txt', content: 'ok\n' },
+    { path: 'demo/tests/base.test.js', content: 'ok' },
   ]);
-  function deps(patchFiles: Array<{ path: string; content: string }>, extraFindings: any[] = []) {
+  const findings = [
+    { severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma subtrai', evidence: 'a - b', recommendation: 'usar a + b' },
+    { severity: 'alta', category: 'seguranca', file: 'src/recibo.js', line: 2, title: 'Recibo inseguro', evidence: 'window.open', recommendation: 'trocar' },
+  ];
+  function deps(options: { fix?: Array<{ path: string; content: string }>; review?: 'aprovar' | 'rejeitar'; proofs?: Array<{ findingId: string; path: string; content: string }> } = {}) {
     const calls: any[] = []; const events: any[] = []; const prompts: any[] = [];
     const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
       calls.push({ command, args, extraEnv, isolated });
       if (command === 'git') return run(command, args, cwd, timeout, extraEnv, false);
-      const file = (p: string) => readFileSync(path.join(cwd, p), 'utf8');
-      const ok = args[0] === 'ci' || (args[1] === 'test' ? file('src/soma.js').includes('a + b') : args[1] === 'build' ? file('src/build.txt').startsWith('ok') : false);
-      return { exitCode: ok ? 0 : 1, stdout: Buffer.from(''), stderr: Buffer.from(ok ? '' : 'FAIL src/soma.js:1 expected 5'), startedAt: '', completedAt: '', durationMs: 1 };
+      const read = (p: string) => { try { return readFileSync(path.join(cwd, p), 'utf8'); } catch { return ''; } };
+      let ok = true; let out = '';
+      if (args[1] === 'test' && read('tests/froc-prova-a01.test.js') && !read('src/soma.js').includes('a + b')) { ok = false; out = 'not ok 1 - A01: soma soma\n  AssertionError: 5 !== -1'; }
+      if (args[1] === 'build') ok = read('src/build.txt').startsWith('ok');
+      return { exitCode: ok ? 0 : 1, stdout: Buffer.from(''), stderr: Buffer.from(out), startedAt: '', completedAt: '', durationMs: 1 };
     };
+    const answer = (obj: any) => ({ candidates: [{ finishReason: 'STOP' }], text: JSON.stringify(obj) });
     const generateContent = async (request: any) => {
       prompts.push(request);
-      if (request.config.responseJsonSchema.required.includes('summary')) return { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify({ summary: 'A soma subtrai.', findings: [
-        { severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma errada', evidence: 'a - b', recommendation: 'usar a + b' }, ...extraFindings] }) };
-      return { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify({ files: patchFiles, commitMessage: 'fix: soma' }) };
+      const sys = String(request.config.systemInstruction);
+      if (sys.includes('comite de auditoria')) return answer({ summary: 'Dois achados.', findings });
+      if (sys.includes('engenheiro de testes')) return answer({ summary: 'provas', files: options.proofs ?? [
+        { findingId: 'A01', path: 'tests/froc-prova-a01.test.js', content: "test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" },
+        { findingId: 'A02', path: 'tests/froc-prova-a02.test.js', content: "test('A02: recibo', () => expect(abre()).toBe(1));" }] });
+      if (sys.includes('engenheiro principal')) return answer({ summary: 'corrige a soma', files: (options.fix ?? [{ path: 'src/soma.js', content: 'export const soma = (a, b) => a + b;\n' }]).map(f => ({ ...f, findingId: 'A01' })) });
+      if (sys.includes('revisor independente')) return answer({ files: [{ path: 'src/soma.js', verdict: options.review ?? 'aprovar', reason: options.review === 'rejeitar' ? 'muda o comportamento além do defeito' : 'corrige exatamente o defeito' }] });
+      throw new Error('pedido inesperado');
     };
-    return { calls, events, prompts, deps: { runner, generateContent, emit: (e: any) => events.push(e), ownership: async () => undefined, fileOwnership: async () => undefined, cleanup: async () => 0, model: 'gemini-test' } };
+    return { calls, events, prompts, deps: { runner, generateContent, emit: (e: any) => events.push(e), ownership: async () => undefined, fileOwnership: async () => undefined, cleanup: async () => 0, wait: async () => undefined, model: 'gemini-test' } };
   }
-  const request = { auditId: 'audit12345', nonce: 'n'.repeat(24), source: { type: 'zip', zipBase64: project().toString('base64'), fileName: 'demo.zip' } };
+  const request = () => ({ auditId: 'audit12345', nonce: 'n'.repeat(24), source: { type: 'zip', zipBase64: project().toString('base64'), fileName: 'demo.zip' } });
 
-  it('corrige, testa de novo e devolve os arquivos completos e cada etapa para a conversa', async () => {
-    const { calls, events, prompts, deps: d } = deps([{ path: 'src/soma.js', content: 'export const soma = (a, b) => a + b;\n' }]);
-    const result = await runExternalAudit(request, d);
-    expect(result.status).toBe('completed');
-    expect(result.files).toEqual([{ path: 'src/soma.js', content: 'export const soma = (a, b) => a + b;\n' }]);
+  it('prova o defeito com teste, corrige, passa no revisor e NÃO mexe no que não provou', async () => {
+    const { calls, events, prompts, deps: d } = deps();
+    const result = await runExternalAudit(request(), d);
+    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
+    expect(result.undecided.map((f: any) => [f.id, f.reason])).toEqual([['A02', 'o teste não mostrou o defeito: pode não ser defeito']]);
+    expect(result.files.map((f: any) => f.path).sort()).toEqual(['src/soma.js', 'tests/froc-prova-a01.test.js']);
+    expect(result.files.some((f: any) => f.path === 'src/recibo.js')).toBe(false);
     expect(result.verified).toBe(true);
-    expect(result.checksBefore.find((c: any) => c.id === 'test')?.passed).toBe(false);
-    expect(result.checksAfter.find((c: any) => c.id === 'test')?.passed).toBe(true);
-    expect(result.report).toContain('**Testado:** sim');
-    expect(events.map(e => e.type)).toEqual(['source', 'checks_before', 'findings', 'round']);
-    expect(events[1].checks.find((c: any) => c.id === 'test').excerpt).toContain('FAIL src/soma.js');
-    expect(events[3]).toMatchObject({ round: 1, accepted: true });
-    // Todo comando do projeto roda isolado e sem herdar variáveis.
+    expect(events.map(e => e.type)).toEqual(['source', 'checks_before', 'findings', 'proof_start', 'proof', 'round', 'review']);
+    expect(result.report).toContain('### Precisa da sua decisão (1)');
+    // As regras do dono vão em todos os pedidos e o projeto roda sempre isolado, sem variáveis herdadas.
+    expect(prompts.every(p => JSON.parse(p.contents[0].text).rules?.dono?.length > 0)).toBe(true);
     expect(calls.every(c => c.isolated === true)).toBe(true);
     expect(calls.filter(c => c.command === 'npm').every(c => Object.keys(c.extraEnv).length === 0)).toBe(true);
-    expect(prompts[0].config.systemInstruction).toMatch(/NAO CONFIAVEIS/);
   });
 
-  it('desfaz a rodada que quebra uma verificação que passava e não entrega arquivos', async () => {
-    const { deps: d } = deps([
-      { path: 'src/soma.js', content: 'export const soma = (a, b) => a + b;\n' },
-      { path: 'src/build.txt', content: 'quebrado\n' },
-    ], [{ severity: 'media', category: 'build', file: 'src/build.txt', title: 'b', evidence: 'e', recommendation: 'r' }]);
-    const result = await runExternalAudit(request, d);
-    expect(result.rounds.every((r: any) => !r.accepted)).toBe(true);
-    expect(result.rounds[0].message).toMatch(/quebrou: build/);
+  it('revisor rejeita: desfaz a correção e não entrega nada', async () => {
+    const { events, deps: d } = deps({ review: 'rejeitar' });
+    const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
+    expect(result.proven).toEqual([]);
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toMatch(/revisor rejeitou a correção: muda o comportamento/);
+    expect(events.find(e => e.type === 'review')?.rejected[0].path).toBe('src/soma.js');
+  });
+
+  it('correção que não faz o teste-prova passar é desfeita e o defeito fica para decisão', async () => {
+    const { deps: d } = deps({ fix: [{ path: 'src/soma.js', content: 'export const soma = (a, b) => a * b;\n' }, { path: 'src/build.txt', content: 'fora dos arquivos permitidos\n' }] });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('provado, mas a correção automática não passou nos testes');
+  });
+
+  it('acrescenta o teste-prova ao script "test" que lista arquivos, sem reformatar o package.json', () => {
+    const original = '{\n    "name": "x",\n    "scripts": { "test": "node --test tests/a.test.ts" }\n}\n';
+    expect(addTestsToScript(original, ['tests/froc-prova-a01.test.ts'])).toBe('{\n    "name": "x",\n    "scripts": { "test": "node --test tests/a.test.ts tests/froc-prova-a01.test.ts" }\n}\n');
+    expect(testConvention([{ path: 'tests/a.test.ts' }], 'node --test tests/a.test.ts').pathFor('A07')).toBe('tests/froc-prova-a07.test.ts');
+    expect(failingFindingIds('ok 1 - A02: passa\nnot ok 2 - A01: falha', ['A01', 'A02'])).toEqual(['A01']);
   });
 });
 
