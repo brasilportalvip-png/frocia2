@@ -651,6 +651,65 @@ describe('auditoria externa: andamento ao vivo na conversa', () => {
     expect(verifyWorkerSignature('{"a":1}', null, secret)).toBe(false);
   });
 
+  /**
+   * A tela do dono, igual ao App.tsx: pergunta /live; se a versão mudou, recarrega as mensagens;
+   * continua perguntando só enquanto active = true. Aqui ela pergunta depois de CADA gravação no
+   * banco (todo momento possível de uma consulta real): se em algum momento ela parar cedo, perde o fim.
+   */
+  function ownerScreen(ctx: ReturnType<typeof makeService>) {
+    const seen = new Set<string>(); let version = ''; let polling = true; let first = true;
+    const tick = async () => {
+      if (!polling) return;
+      const live = await ctx.service.liveState('admin1', 'conv1');
+      const changed = first || live.version !== version;
+      version = live.version; first = false;
+      if (changed) for (const m of ctx.messages()) if (m.conversationId === 'conv1') seen.add(m.id);
+      polling = live.active;
+    };
+    const service: any = ctx.service;
+    const post = service.postMessage.bind(service);
+    service.postMessage = async (...args: any[]) => { await post(...args); await tick(); };
+    const refOf = service.ref.bind(service);
+    service.ref = (id: string) => { const r = refOf(id); return { ...r, get: r.get.bind(r), update: async (d: any) => { await r.update(d); await tick(); } }; };
+    return { tick, seen, isPolling: () => polling };
+  }
+
+  for (const outcome of ['completed', 'failed'] as const) {
+    it(`caminho do dono (${outcome === 'completed' ? 'PR e CI' : 'falha'}): a tela recebe TODAS as mensagens, inclusive a final, sem recarregar`, async () => {
+      const ctx = makeService(fakeGithub({ pulls: [] }));
+      await externalAuditReply(ctx.service, { ...admin, prompt: 'audite https://github.com/dono/app' });
+      const [queued] = [...ctx.rows.get('external_audits')!.values()] as ExternalAuditDoc[];
+      const screen = ownerScreen(ctx);
+      await screen.tick();
+      expect(screen.isPolling()).toBe(true);
+      let nonce = ''; let polls = 0;
+      const events = [{ type: 'source', sourceLabel: 'dono/app', baseSha: 'a'.repeat(40), defaultBranch: 'main', fileCount: 3, checks: ['npm test'] }];
+      const fetcher = signedWorker((_url, body) => {
+        if (body) { nonce = body.nonce; return { status: 200, payload: { status: 'running', jobId: 'job1', nonce, auditId: queued.id, events } }; }
+        if (++polls < 2) return { status: 200, payload: { status: 'running', nonce, auditId: queued.id, events } };
+        if (outcome === 'failed') return { status: 200, payload: { status: 'failed', nonce, auditId: queued.id, events, message: 'O ZIP está corrompido.' } };
+        return { status: 200, payload: { status: 'completed', nonce, auditId: queued.id, events, summary: 'ok', findings: [{}], bySeverity: { alta: 1 },
+          checksAfter: [{ id: 'test', command: 'npm test', passed: true, exitCode: 0 }], files: [{ path: 'src/a.js', content: 'x\n' }],
+          baseSha: 'a'.repeat(40), verified: true, report: '## r', commitMessage: 'fix' } };
+      });
+      const runner = new ExternalAuditRunner({ service: ctx.service, workerUrl: 'http://w', workerToken: 't', signingSecret: secret, fetch: fetcher, sleep: async () => undefined, log: () => undefined });
+      await runner.drain(Date.now() + 60 * 60_000);
+      const written = ctx.messages().filter(m => m.origin === 'external_audit' && m.role === 'assistant');
+      const missed = written.filter(m => !screen.seen.has(m.id)).map(m => String(m.content).slice(0, 60));
+      expect(missed).toEqual([]);
+      if (outcome === 'completed') {
+        expect(written.some(m => /Abri o Pull Request #7/.test(m.content))).toBe(true);
+        expect(written.at(-1)!.content).toMatch(/CI do PR #7/);
+      } else expect(written.at(-1)!.content).toMatch(/ZIP está corrompido/);
+      expect(screen.isPolling()).toBe(false); // e para de perguntar no fim
+      // A simulação acima copia a tela de verdade: se o App.tsx mudar essa lógica, este teste avisa.
+      const app = read('src/App.tsx');
+      expect(app).toMatch(/const changed = !first && live\.version !== auditLiveVersionRef\.current;/);
+      expect(app).toMatch(/if \(changed\) await loadMessagesForConversation\(convId\);/);
+      expect(app).toMatch(/if \(live\.active && !cancelled\) timer = window\.setTimeout/);
+    });
+  }
+
   it('escreve cada etapa na conversa, abre o PR e confirma o merge ok', async () => {
     const pulls: any[] = [];
     const ctx = makeService(fakeGithub({ pulls }));
