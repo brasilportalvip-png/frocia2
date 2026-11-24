@@ -297,6 +297,42 @@ async function chownTree(dir) {
 // ---------------------------------------------------------------------------
 // Deteccao do projeto e verificacoes
 // ---------------------------------------------------------------------------
+/**
+ * Projeto com arquivos de teste mas sem script "test" (comum em sites gerados por IA):
+ * descobre como roda-los, para nao auditar "as cegas". Retorna null se nao ha testes.
+ */
+export function inferTestCommand(files, deps = {}) {
+  const tests = files.map(f => f.path).filter(p => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p)
+    && !/(?:^|\/)(?:node_modules|e2e|playwright|cypress|dist|build)\//.test(p));
+  if (!tests.length) return null;
+  if (deps.vitest) return { script: 'vitest run', command: 'npx', args: ['--no-install', 'vitest', 'run'] };
+  if (deps.jest) return { script: 'jest', command: 'npx', args: ['--no-install', 'jest'] };
+  const patterns = [...new Set(tests.map(p => {
+    const dir = p.includes('/') ? p.split('/')[0] : '';
+    const kind = p.match(/\.(test|spec)\.([cm]?[jt]sx?)$/);
+    return `${dir ? `${dir}/**/` : ''}*.${kind[1]}.${kind[2]}`;
+  }))].sort();
+  const usesTs = tests.some(p => /\.[cm]?tsx?$/.test(p));
+  const quoted = patterns.map(p => `"${p}"`).join(' ');
+  if (usesTs && deps.tsx) return { script: `tsx --test ${quoted}`, command: 'npx', args: ['--no-install', 'tsx', '--test', ...patterns] };
+  return { script: `node --test ${quoted}`, command: 'node', args: ['--test', ...patterns] };
+}
+
+/** Coloca o script "test" no package.json sem mexer no resto da formatacao. */
+export function addTestScript(packageJsonText, script) {
+  const pkg = JSON.parse(packageJsonText);
+  if (pkg?.scripts?.test) return null;
+  const at = packageJsonText.search(/"scripts"\s*:\s*\{/);
+  if (at >= 0) {
+    const open = packageJsonText.indexOf('{', at);
+    const indent = (packageJsonText.slice(open + 1).match(/\n([ \t]+)"/) || [])[1] || '    ';
+    const empty = /^\s*\}/.test(packageJsonText.slice(open + 1));
+    return `${packageJsonText.slice(0, open + 1)}\n${indent}"test": ${JSON.stringify(script)}${empty ? '' : ','}${packageJsonText.slice(open + 1)}`;
+  }
+  pkg.scripts = { ...(pkg.scripts || {}), test: script };
+  return `${JSON.stringify(pkg, null, 2)}\n`;
+}
+
 export function planChecks(files, packageJsonText) {
   const names = new Set(files.map(f => f.path));
   if (!packageJsonText) return { kind: 'unknown', checks: [], install: null, notes: ['Projeto sem package.json na raiz: instalação, testes e build automáticos não foram executados.'] };
@@ -318,8 +354,12 @@ export function planChecks(files, packageJsonText) {
   if (typecheck) checks.push({ id: 'typecheck', args: ['run', typecheck], display: `npm run ${typecheck}` });
   else if (names.has('tsconfig.json') && deps.typescript) checks.push({ id: 'typecheck', command: 'npx', args: ['--no-install', 'tsc', '--noEmit'], display: 'npx tsc --noEmit' });
   if (script('lint')) checks.push({ id: 'lint', args: ['run', 'lint'], display: 'npm run lint' });
-  if (script('test') && !NO_TEST_SCRIPT.test(scripts.test)) checks.push({ id: 'test', args: ['run', 'test'], display: 'npm test' });
-  else notes.push('O projeto não tem script de testes ("test"): nada foi testado automaticamente além de tipos e build.');
+  const inferred = !(script('test') && !NO_TEST_SCRIPT.test(scripts.test)) ? inferTestCommand(files, deps) : null;
+  if (!inferred && script('test') && !NO_TEST_SCRIPT.test(scripts.test)) checks.push({ id: 'test', args: ['run', 'test'], display: 'npm test' });
+  else if (inferred) {
+    checks.push({ id: 'test', command: inferred.command, args: inferred.args, display: `${inferred.script.replace(/"/g, '')} (o projeto não tem script "test"; descobri pelos arquivos de teste)`, inferred: true, script: inferred.script });
+    notes.push(`O projeto tem testes mas não tem script "test" no package.json: rodei com \`${inferred.script}\`.`);
+  } else notes.push('O projeto não tem script de testes ("test"): nada foi testado automaticamente além de tipos e build.');
   if (script('build')) checks.push({ id: 'build', args: ['run', 'build'], display: 'npm run build' });
   return { kind: 'node', install, checks, notes };
 }
@@ -861,7 +901,8 @@ export async function runExternalAudit(request, deps) {
     const testCheck = plan.checks.find(c => c.id === 'test');
     const testsGreen = current.find(r => r.id === 'test')?.passed;
     const pkgOriginal = await readProjectText(root, 'package.json');
-    const convention = testConvention(files, (() => { try { return JSON.parse(pkgOriginal || '{}')?.scripts?.test || ''; } catch { return ''; } })());
+    const testScript = (() => { try { return JSON.parse(pkgOriginal || '{}')?.scripts?.test || ''; } catch { return ''; } })() || testCheck?.script || '';
+    const convention = testConvention(files, testScript);
     const proofFiles = new Map(); // id -> caminho do teste-prova
     const lockFiles = new Map(); // id -> caminho do teste que trava o comportamento atual
     const syncScript = async () => {
@@ -874,7 +915,6 @@ export async function runExternalAudit(request, deps) {
       for (const f of actionable) undecided.push({ ...pick(f), reason: 'o projeto não tem testes passando para provar o defeito antes de mexer' });
     } else if (actionable.length) {
       // Agente com ferramentas: investiga, prova rodando o teste, trava o comportamento e corrige rodando.
-      const testScript = (() => { try { return JSON.parse(pkgOriginal || '{}')?.scripts?.test || ''; } catch { return ''; } })();
       const readText = p => readProjectText(root, p, 1_000_000);
       const toolsFor = writable => buildTools({ root, files, readText, writeFile: writeTracked, runner, testScript, writable, cleanup });
       const agent = options => runAgent({ generateContent: deps.generateContent, model, wait: deps.wait, ...options,
@@ -1065,6 +1105,12 @@ export async function runExternalAudit(request, deps) {
     if (!reviewable.some(p => changed.has(p)) && (proofFiles.size || lockFiles.size)) {
       for (const p of [...proofFiles.values(), ...lockFiles.values()]) await restore(p);
       proofFiles.clear(); lockFiles.clear(); await syncScript();
+    }
+
+    // Testes descobertos sem script "test": o PR passa a ter o script, para as provas rodarem no "npm test".
+    if (testCheck?.inferred && pkgOriginal !== null && (proofFiles.size || lockFiles.size)) {
+      const updated = addTestScript(pkgOriginal, testCheck.script);
+      if (updated) { await writeTracked('package.json', updated); notes.push(`Adicionei o script "test" (\`${testCheck.script}\`) ao package.json: sem ele, os testes do projeto e as provas não rodam no "npm test".`); }
     }
 
     // 5. Resultado: arquivos completos para o Pull Request
