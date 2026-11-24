@@ -25,6 +25,8 @@ interface ZipInspectorModalProps {
   onConvertProject: (analysis: ZipProjectAnalysis) => void;
   /** Abre o ZIP como projeto no editor (prévia + código disponível para o chat). */
   onOpenInEditor?: () => Promise<void>;
+  /** Administrador: auditoria completa do projeto, relatada na conversa, com o PR aberto pelo Froc IA. */
+  onAuditInChat?: () => Promise<void>;
   initialFile?: UploadedFile | null;
 }
 
@@ -41,8 +43,22 @@ export const ZipInspectorModal: React.FC<ZipInspectorModalProps> = ({
   onClose,
   onConvertProject,
   onOpenInEditor,
+  onAuditInChat,
   initialFile
 }) => {
+  const [isStartingAudit, setIsStartingAudit] = useState(false);
+  const handleAuditInChat = async () => {
+    if (!onAuditInChat || isStartingAudit) return;
+    setIsStartingAudit(true);
+    setOpenError(null);
+    try {
+      await onAuditInChat();
+    } catch (error) {
+      setOpenError(error instanceof Error ? error.message : 'Não foi possível enviar o ZIP para a auditoria.');
+    } finally {
+      setIsStartingAudit(false);
+    }
+  };
   const [isOpeningInEditor, setIsOpeningInEditor] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
   const handleOpenInEditor = async () => {
@@ -429,6 +445,16 @@ export const ZipInspectorModal: React.FC<ZipInspectorModalProps> = ({
                 >
                   Fechar
                 </button>
+                {onAuditInChat && (
+                  <button
+                    type="button"
+                    onClick={() => void handleAuditInChat()}
+                    disabled={isStartingAudit}
+                    className="rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white transition hover:brightness-110 disabled:opacity-60"
+                  >
+                    {isStartingAudit ? 'Enviando…' : 'Auditoria completa'}
+                  </button>
+                )}
                 {onOpenInEditor && (
                   <button
                     type="button"

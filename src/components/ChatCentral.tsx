@@ -58,6 +58,7 @@ import { MessageZipButton } from './MessageZipButton';
 import { isProjectCreationRequest } from '../services/projectCreationIntent';
 import { extractGithubCodeRequest, extractGithubImportRequest } from '../services/githubImportIntent';
 import { openCodeWorkspace } from './CodeWorkspacePanel';
+import { isAuditConversationMessage } from '../../shared/externalAuditIntent';
 import { UrlImporterModal } from './UrlImporterModal';
 import { VoiceRecorderModal } from './VoiceRecorderModal';
 import { ZipInspectorModal } from './ZipInspectorModal';
@@ -1271,6 +1272,25 @@ export const ChatCentral: React.FC<
     setZipForInspection(null);
   };
 
+  // Administrador: guarda o ZIP para a auditoria e faz o pedido na conversa.
+  // O andamento, os erros achados e o link do PR chegam como mensagens do Froc IA.
+  const handleAuditZipInChat = async () => {
+    const zip = zipForInspection;
+    const base64 =
+      zip?.contentBase64 ||
+      (zip?.dataUrl && zip.dataUrl.includes(',') ? zip.dataUrl.slice(zip.dataUrl.indexOf(',') + 1) : '');
+    if (!zip || !base64) throw new Error('Envie o ZIP de novo para a auditoria.');
+    if (base64.length > 4_600_000)
+      throw new Error('O ZIP passa de 3,3 MB. Tire node_modules, dist e .git, ou mande o link do GitHub na conversa.');
+    const { apiClient } = await import('../services/apiClient');
+    await apiClient('/api/admin/external-audits/zip', {
+      method: 'POST',
+      body: JSON.stringify({ fileName: zip.name, zipBase64: base64 })
+    });
+    setZipForInspection(null);
+    await onSendMessage(`Faça a auditoria completa deste projeto (${zip.name}).`, 'Inteligente', []);
+  };
+
   const handleZipConversion = async (
     analysis: ZipProjectAnalysis
   ) => {
@@ -1304,6 +1324,19 @@ export const ChatCentral: React.FC<
       (!normalizedText && attachedFiles.length === 0) ||
       isGenerating
     ) {
+      return;
+    }
+
+    // Administrador: auditoria completa de projetos acontece na própria conversa
+    // ("faça uma auditoria completa em https://github.com/dono/repo", "merge ok", "abra o PR").
+    // Vai direto para o chat, sem abrir editor, importador ou criador de projetos.
+    if (user?.role === 'admin' && attachedFiles.length === 0 && isAuditConversationMessage(normalizedText)) {
+      try {
+        await onSendMessage(normalizedText, 'Inteligente', []);
+        setInputText('');
+      } catch {
+        return;
+      }
       return;
     }
 
@@ -2191,6 +2224,7 @@ await onSendMessage(
           void handleZipConversion(analysis);
         }}
         onOpenInEditor={handleOpenZipInEditor}
+        onAuditInChat={user?.role === 'admin' ? handleAuditZipInChat : undefined}
       />
 
       <KnowledgeBaseModal

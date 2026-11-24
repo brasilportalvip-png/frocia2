@@ -3,6 +3,7 @@ import { engineeringTask, generationInput } from './task-evidence.mjs';
 import { createEngineeringModelSession } from './engineering-model-session.mjs';
 import { installPreviewProtection, previewProtectionHeaders } from './preview-protection.mjs';
 import { registerProfessionalFactory } from './professional-factory.mjs';
+import { registerExternalAudit } from './external-audit.mjs';
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -24,6 +25,8 @@ import { generateStructuredPatch, safeRepoPath } from './patch-generation.mjs';
 
 const app = express();
 app.disable('x-powered-by');
+// Auditoria externa recebe o ZIP do projeto (ate 25 MB, ~34 MB em base64); o resto continua em 2 MB.
+app.use('/audit/jobs', express.json({ limit: '36mb' }));
 app.use(express.json({ limit: '2mb' }));
 const PORT = Number(process.env.PORT || 8080);
 const REQUIRED_COMMANDS = ['install', 'typecheck', 'lint', 'test', 'e2e', 'security-audit', 'production-integrity', 'build', 'diff-check'];
@@ -51,6 +54,11 @@ function sendSigned(res, payload, status = 200) {
   return res.status(status).send(raw);
 }
 registerProfessionalFactory(app, authenticate, sendSigned, chromium, AxeBuilder);
+registerExternalAudit(app, authenticate, sendSigned, {
+  // A chave fica so neste processo; o projeto auditado roda como usuario 10001 sem ambiente herdado.
+  generateContent: request => new GoogleGenAI({ apiKey: required('GEMINI_API_KEY') }).models.generateContent(request),
+  model: () => process.env.ENGINEERING_MODEL || 'gemini-3.8-flash',
+});
 
 async function mustRun(id, command, args, display, cwd, timeout = 10 * 60_000) {
   console.log('[worker:command]', JSON.stringify({ id, event: 'start' }));

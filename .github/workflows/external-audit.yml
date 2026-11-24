@@ -1,0 +1,98 @@
+name: Froc.IA - Auditoria de Projetos Externos
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: frocia-external-audit
+  cancel-in-progress: false
+jobs:
+  audit-projects:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443 github.com:443 codeload.github.com:443 *.githubusercontent.com:443 *.githubapp.com:443
+            registry.npmjs.org:443 nodejs.org:443
+            auth.docker.io:443 registry-1.docker.io:443 production.cloudflare.docker.com:443 production.cloudfront.docker.com:443 *.docker.io:443
+            docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com:443
+            deb.debian.org:80 security.debian.org:80
+            cdn.playwright.dev:443 playwright.download.prss.microsoft.com:443 playwright.azureedge.net:443
+            generativelanguage.googleapis.com:443 storage.googleapis.com:443 *.googleapis.com:443 *.firebaseio.com:443
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24.22.1'
+          cache: npm
+      - run: npm ci
+      - name: Consultar fila
+        id: queue
+        env:
+          NODE_ENV: test
+          FIREBASE_SERVICE_ACCOUNT_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KEY }}
+          MEMORY_ENCRYPTION_KEY: ${{ secrets.MEMORY_ENCRYPTION_KEY }}
+        run: node --import tsx scripts/external-audit-runner.ts --check
+      - name: Construir executor isolado
+        if: steps.queue.outputs.has_jobs == 'true'
+        run: docker build -t frocia-audit-worker ./worker
+      - name: Isolar rede do executor (firewall + proxy com allowlist)
+        if: steps.queue.outputs.has_jobs == 'true'
+        run: sudo bash scripts/worker-egress-firewall.sh up frocia-audit-worker
+      - name: Iniciar executor
+        if: steps.queue.outputs.has_jobs == 'true'
+        env:
+          # A chave do Gemini fica no processo do executor (root). O projeto auditado roda como
+          # usuario 10001, com ambiente minimo e sem nenhum segredo (worker/sandbox-process.mjs).
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ENGINEERING_MODEL: ${{ vars.ENGINEERING_MODEL || vars.GEMINI_CODE_MODEL || '' }}
+          SELF_EVOLUTION_WORKER_TOKEN: ${{ secrets.SELF_EVOLUTION_WORKER_TOKEN }}
+          SELF_EVOLUTION_WORKER_SIGNING_SECRET: ${{ secrets.SELF_EVOLUTION_WORKER_SIGNING_SECRET }}
+        run: |
+          mapfile -t egress_args < <(bash scripts/worker-egress-firewall.sh worker-args)
+          docker run -d --name frocia-audit-worker --read-only "${egress_args[@]}" \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=6g \
+            --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges --pids-limit 512 --memory 6g --cpus 2 \
+            -p 127.0.0.1:8080:8080 \
+            -e GEMINI_API_KEY -e ENGINEERING_MODEL \
+            -e SELF_EVOLUTION_WORKER_TOKEN -e SELF_EVOLUTION_WORKER_SIGNING_SECRET \
+            -e SANDBOX_NETWORK_POLICY=restricted frocia-audit-worker
+          for i in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Conferir binarios e isolamento
+        if: steps.queue.outputs.has_jobs == 'true'
+        run: |
+          docker exec frocia-audit-worker node /worker/sandbox-preflight.mjs
+          bash scripts/verify-worker-egress.sh frocia-audit-worker
+      - name: Executar auditorias e abrir os Pull Requests
+        if: steps.queue.outputs.has_jobs == 'true'
+        env:
+          NODE_ENV: test
+          FIREBASE_SERVICE_ACCOUNT_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KEY }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID || vars.FIREBASE_PROJECT_ID }}
+          FIREBASE_STORAGE_BUCKET: ${{ secrets.FIREBASE_STORAGE_BUCKET || vars.FIREBASE_STORAGE_BUCKET }}
+          MEMORY_ENCRYPTION_KEY: ${{ secrets.MEMORY_ENCRYPTION_KEY }}
+          SELF_EVOLUTION_WORKER_URL: http://127.0.0.1:8080
+          SELF_EVOLUTION_WORKER_TOKEN: ${{ secrets.SELF_EVOLUTION_WORKER_TOKEN }}
+          SELF_EVOLUTION_WORKER_SIGNING_SECRET: ${{ secrets.SELF_EVOLUTION_WORKER_SIGNING_SECRET }}
+          # Credencial para abrir o PR no repositorio auditado: GitHub App do Froc IA instalado nele,
+          # ou um token com escrita. Nunca entra no executor nem no projeto auditado.
+          GITHUB_APP_ID: ${{ secrets.FROC_GITHUB_APP_ID || vars.FROC_GITHUB_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.FROC_GITHUB_APP_PRIVATE_KEY }}
+          GITHUB_APP_SLUG: ${{ vars.FROC_GITHUB_APP_SLUG || secrets.FROC_GITHUB_APP_SLUG }}
+          GITHUB_APP_TOKEN: ${{ secrets.FROC_GITHUB_APP_TOKEN }}
+          EXTERNAL_AUDIT_GITHUB_TOKEN: ${{ secrets.EXTERNAL_AUDIT_GITHUB_TOKEN || secrets.SELF_EVOLUTION_GITHUB_TOKEN }}
+        run: node --import tsx scripts/external-audit-runner.ts --run
+      - name: Finalizar executor
+        if: always()
+        run: docker rm -f frocia-audit-worker || true

@@ -4,6 +4,7 @@ import { AuthenticatedRequest } from '../types.js';
 import { AIExecutionService } from '../ai/aiExecutionService.js';
 import { SelfSiteOwnerService } from '../selfEvolution/selfSiteOwnerService.js';
 import { SelfSiteChatControlService } from '../ai/selfSiteChatControlService.js';
+import { ExternalAuditChatService } from '../externalAudit/externalAuditChatService.js';
 import { GeminiProvider } from '../ai/providers/geminiProvider.js';
 import { ContextBuilder, ContextLimitExceededError } from '../ai/contextBuilder.js';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -472,7 +473,10 @@ aiRouter.post(
           conversationId
         );
       }
-      const operational = await SelfSiteChatControlService.respond({ ...parsedRequest, prompt: sanitizedPrompt,
+      // Auditoria completa de projetos externos (admin): acontece na própria conversa.
+      const operational = await ExternalAuditChatService.respond({ ...parsedRequest, prompt: sanitizedPrompt,
+        userId: uid, tenantId: req.user!.tenantId, trustedUserRole: req.user!.role }) ||
+        await SelfSiteChatControlService.respond({ ...parsedRequest, prompt: sanitizedPrompt,
         userId: uid, tenantId: req.user!.tenantId, trustedUserRole: req.user!.role }, req.correlationId);
       if (operational) {
         res.setHeader('Content-Type', 'text/event-stream');
