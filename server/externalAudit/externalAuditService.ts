@@ -218,6 +218,16 @@ export class ExternalAuditService {
     return { ...doc, dispatch };
   }
 
+  /** Aciona o executor de novo quando o pedido ficou parado (no máximo a cada 10 minutos). */
+  async redispatch(doc: ExternalAuditDoc): Promise<{ success: boolean; message: string } | null> {
+    if (doc.status !== 'queued' || this.now() - (doc.dispatch?.at || 0) < 10 * 60_000) return null;
+    let outcome: { success: boolean; message: string };
+    try { outcome = await this.deps.dispatch(); }
+    catch (error) { outcome = { success: false, message: error instanceof Error ? error.message.slice(0, 300) : 'falha ao acionar o GitHub Actions' }; }
+    await this.ref(doc.id).update({ dispatch: { success: outcome.success, message: outcome.message.slice(0, 500), at: this.now() } });
+    return outcome;
+  }
+
   /** Auditorias desta conversa, mais recente primeiro. */
   async forConversation(uid: string, conversationId: string): Promise<ExternalAuditDoc[]> {
     const snap = await this.deps.db.collection(EXTERNAL_AUDITS).where('conversationId', '==', conversationId).limit(50).get();

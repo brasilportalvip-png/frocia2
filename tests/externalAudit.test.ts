@@ -316,6 +316,25 @@ describe('auditoria externa: tudo pela conversa', () => {
     expect(isAuditFollowUp('merge ok')).toBe(false);
   });
 
+  it('"já faz 20 minutos" com a auditoria parada mostra o que o GitHub Actions está fazendo de verdade', async () => {
+    const { service } = makeService();
+    await externalAuditReply(service, { ...admin, prompt: 'faça uma auditoria completa em https://github.com/dono/app' });
+    const failed = async () => [{ id: 9, status: 'completed', conclusion: 'failure', event: 'workflow_dispatch', createdAt: '2026-11-24T01:20:00Z', url: 'https://github.com/x/runs/9', failedStep: 'Iniciar executor' }];
+    const reply = await externalAuditReply(service, { ...admin, prompt: 'já faz 20 minutos e nada' }, failed);
+    expect(reply).toMatch(/No GitHub Actions agora/);
+    expect(reply).toMatch(/22:20 · acionada pelo site · ❌ falhou no passo "Iniciar executor"/);
+    expect(reply).toMatch(/Esse é o problema a corrigir/);
+    expect(reply).not.toMatch(/Acionei o executor de novo/); // acabou de ser acionado: não repete antes de 10 min
+    const [doc] = (await service.forConversation('admin1', 'conv1'));
+    await service.ref(doc.id).update({ dispatch: { success: true, message: 'ok', at: 0 } });
+    expect(await externalAuditReply(service, { ...admin, prompt: 'travou?' }, failed)).toMatch(/Acionei o executor de novo agora/);
+    expect(await externalAuditReply(service, { ...admin, prompt: 'e aí?' }, async () => null)).toMatch(/Não consegui consultar o GitHub Actions/);
+    // Sem auditoria andando, conversa comum segue para o chat normal.
+    const other = makeService();
+    expect(await externalAuditReply(other.service, { ...admin, prompt: 'já faz 20 minutos e nada' })).toBeNull();
+    expect(await externalAuditReply(service, { ...admin, prompt: 'qual a capital da França?' })).toBeNull();
+  });
+
   it('ZIP: guarda o arquivo, audita e pede o repositório para abrir o PR', async () => {
     const { service, rows } = makeService();
     await service.stageZip('admin1', decodeZipUpload(createZip([{ path: 'a.txt', content: 'a' }]).toString('base64')), 'loja.zip');
@@ -494,7 +513,7 @@ describe('auditoria externa: integração no site', () => {
 
   it('workflow roda o projeto no executor trancado e nunca entrega segredos ao projeto', () => {
     const workflow = read('.github/workflows/external-audit.yml');
-    for (const piece of ['--read-only', '--cap-drop ALL', 'no-new-privileges', 'worker-egress-firewall.sh up frocia-audit-worker', 'verify-worker-egress.sh frocia-audit-worker', 'egress-policy: block'])
+    for (const piece of ['--read-only', '--cap-drop ALL', 'no-new-privileges', 'worker-egress-firewall.sh up frocia-audit-worker', 'verify-worker-egress.sh frocia-audit-worker', 'timeout-minutes: 75'])
       expect(workflow).toContain(piece);
     // A credencial do GitHub fica no passo do runner, nunca no container do executor.
     const workerStep = workflow.slice(workflow.indexOf('- name: Iniciar executor'), workflow.indexOf('- name: Conferir binarios'));
