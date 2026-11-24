@@ -19,6 +19,8 @@ import {
   isMergeOkCommand,
   isOpenPullRequestCommand,
   isZipAuditRequest,
+  parseRuleCommand,
+  parseScheduleCommand,
 } from '../../shared/externalAuditIntent.js';
 import { formatAuditStarted } from './externalAuditMessages.js';
 
@@ -34,8 +36,42 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   const prompt = params.prompt.trim();
   const conversationId = params.conversationId;
   const urls = githubUrlsIn(prompt);
-  // Sem nenhum sinal de auditoria, nem consulta o banco: a mensagem segue para o chat normal.
+  // Regras do dono por projeto: "regra do froc-x-uber: ...", "regras do froc-x-uber", "apague a regra 2 do froc-x-uber".
+  const ruleCommand = parseRuleCommand(prompt);
+  if (ruleCommand) {
+    const known = await service.knownRepos(params.uid);
+    if (known.has(ruleCommand.repo)) {
+      if (ruleCommand.action === 'add') {
+        const rules = await service.addRule(params.uid, ruleCommand.repo, ruleCommand.text);
+        return `📌 **Regra salva para o ${ruleCommand.repo}.** Toda auditoria dele vai respeitar:\n${rules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`;
+      }
+      if (ruleCommand.action === 'delete') {
+        const { removed, rules } = await service.deleteRule(params.uid, ruleCommand.repo, ruleCommand.index);
+        if (!removed) return `Não existe a regra ${ruleCommand.index} no ${ruleCommand.repo}. Diga "regras do ${ruleCommand.repo}" para ver a lista.`;
+        return `🗑️ Apaguei a regra "${removed}" do ${ruleCommand.repo}.${rules.length ? `\nFicaram:\n${rules.map((r, i) => `${i + 1}. ${r}`).join('\n')}` : ' Não sobrou nenhuma regra.'}`;
+      }
+      const rules = await service.rulesFor(params.uid, ruleCommand.repo);
+      return rules.length
+        ? `**Regras do ${ruleCommand.repo}** (toda auditoria respeita):\n${rules.map((r, i) => `${i + 1}. ${r}`).join('\n')}\n\nPara acrescentar: "regra do ${ruleCommand.repo}: ...". Para apagar: "apague a regra 2 do ${ruleCommand.repo}".`
+        : `O ${ruleCommand.repo} ainda não tem regras salvas. Para criar: "regra do ${ruleCommand.repo}: corrida aceita volta para o passageiro em 30 minutos".`;
+    }
+  }
+
+  // Auditoria semanal: "audite <link> toda semana", "pare a auditoria semanal do <projeto>", "auditorias agendadas".
+  const scheduleCommand = parseScheduleCommand(prompt);
+  if (scheduleCommand?.action === 'list') {
+    const list = await service.schedules(params.uid);
+    return list.length
+      ? `🗓️ **Auditorias semanais ligadas:**\n${list.map(s => `- ${s.owner}/${s.repo} — próxima por volta de ${new Date(s.lastQueuedAt + s.everyDays * 86_400_000).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`).join('\n')}`
+      : 'Nenhuma auditoria semanal ligada. Para ligar: "audite https://github.com/dono/repo toda semana".';
+  }
+  if (scheduleCommand?.action === 'stop') {
+    const stopped = await service.unschedule(params.uid, scheduleCommand.repo);
+    return stopped.length ? `⏹️ Desliguei a auditoria semanal do ${scheduleCommand.repo}.` : `Não há auditoria semanal ligada para o ${scheduleCommand.repo}.`;
+  }
+
   const followUp = isAuditFollowUp(prompt);
+  // Sem nenhum sinal de auditoria, nem consulta o banco: a mensagem segue para o chat normal.
   const waitingTalk = !urls.length && isAuditWaitingTalk(prompt);
   if (!urls.length && !followUp && !waitingTalk && !isMergeOkCommand(prompt) && !isOpenPullRequestCommand(prompt) && !isAuditStatusQuestion(prompt) &&
       !(auditRequestUrls(prompt) && isZipAuditRequest(prompt))) return null;
@@ -97,8 +133,15 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
     if (running) return `A auditoria de **${running.label}** já está ${running.status === 'running' ? 'rodando' : 'na fila'} nesta conversa. Vou escrevendo o andamento aqui.`;
     created = await service.create({ uid: params.uid, tenantId: params.tenantId, conversationId,
       source: { type: 'github', owner: repo.owner, repo: repo.repo, ref: repo.ref, url: repo.url }, target: null });
+    if (scheduleCommand?.action === 'start') {
+      await service.schedule({ uid: params.uid, tenantId: params.tenantId, conversationId, owner: repo.owner, repo: repo.repo, url: repo.url });
+      const rules = await service.rulesFor(params.uid, repo.repo);
+      return `${formatAuditStarted(created.label, Boolean(created.dispatch?.success), created.dispatch?.message || '')}\n\n🗓️ **Auditoria semanal ligada:** toda semana eu audito o ${repo.repo} de novo e escrevo o resultado aqui nesta conversa.${rules.length ? ` Ela respeita as ${rules.length} regra(s) que você salvou.` : ''}`;
+    }
   }
-  const started = formatAuditStarted(created.label, Boolean(created.dispatch?.success), created.dispatch?.message || '');
+  const savedRules = created.source.type === 'github' ? await service.rulesFor(params.uid, created.source.repo) : [];
+  const started = formatAuditStarted(created.label, Boolean(created.dispatch?.success), created.dispatch?.message || '') +
+    (savedRules.length ? `\n\n📌 Vou respeitar as ${savedRules.length} regra(s) que você salvou para o ${created.source.type === 'github' ? created.source.repo : ''}.` : '');
   return created.source.type === 'zip' && !created.target
     ? `${started}\n\nComo veio em ZIP, no fim vou precisar do link do repositório no GitHub para abrir o PR (pode mandar já ou quando eu terminar).`
     : started;

@@ -4,6 +4,7 @@ import { createEngineeringModelSession } from './engineering-model-session.mjs';
 import { installPreviewProtection, previewProtectionHeaders } from './preview-protection.mjs';
 import { registerProfessionalFactory } from './professional-factory.mjs';
 import { registerExternalAudit } from './external-audit.mjs';
+import { anthropicReviewer } from './external-audit-quality.mjs';
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -59,6 +60,14 @@ registerExternalAudit(app, authenticate, sendSigned, {
   // A chave fica so neste processo; o projeto auditado roda como usuario 10001 sem ambiente herdado.
   generateContent: request => new GoogleGenAI({ apiKey: required('GEMINI_API_KEY') }).models.generateContent(request),
   model: () => process.env.ENGINEERING_MODEL || 'gemini-3.8-flash',
+  // Teste no navegador de verdade do build do projeto auditado.
+  chromium,
+  // Revisor de outra empresa (Claude) quando a chave existir; senao o Gemini (REVIEW_MODEL, se definido).
+  ...(process.env.ANTHROPIC_API_KEY?.trim() ? {
+    externalReviewer: anthropicReviewer({ apiKey: process.env.ANTHROPIC_API_KEY.trim(), model: process.env.ANTHROPIC_REVIEW_MODEL?.trim() || 'claude-sonnet-5-5' }),
+    externalReviewerName: 'Claude (Anthropic)',
+  } : {}),
+  ...(process.env.REVIEW_MODEL?.trim() ? { reviewModel: process.env.REVIEW_MODEL.trim() } : {}),
   // Erro do provedor: troca para outro modelo disponivel (mesma regra do agente de engenharia).
   nextModel: async (current, error) => {
     auditModelSession ||= createEngineeringModelSession({

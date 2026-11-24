@@ -141,3 +141,34 @@ export async function resolveRepositoryWriteApi(owner: string, repo: string, fet
     installUrl,
   );
 }
+
+export interface PullRequestChecks {
+  checks: Array<{ name: string; status: string; conclusion: string | null; url: string }>;
+  statuses: Array<{ context: string; state: string; url: string | null }>;
+  /** Todos terminaram (ou nao ha nenhum). */
+  done: boolean;
+  failed: string[];
+  previewUrl: string | null;
+}
+
+/** CI (check-runs) e status (ex.: deploy de preview da Vercel) do commit do PR. */
+export async function pullRequestChecks(api: GithubApi, owner: string, repo: string, sha: string): Promise<PullRequestChecks> {
+  if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Commit inválido.');
+  const base = repoPath(owner, repo);
+  const runs = await api('GET', `${base}/commits/${sha}/check-runs?per_page=50`);
+  const status = await api('GET', `${base}/commits/${sha}/status`);
+  const checks: PullRequestChecks['checks'] = (Array.isArray(runs.json?.check_runs) ? runs.json.check_runs : []).map((c: any) => ({
+    name: String(c.name || ''), status: String(c.status || ''), conclusion: c.conclusion ? String(c.conclusion) : null, url: String(c.html_url || c.details_url || ''),
+  }));
+  const statuses: PullRequestChecks['statuses'] = (Array.isArray(status.json?.statuses) ? status.json.statuses : []).map((c: any) => ({
+    context: String(c.context || ''), state: String(c.state || ''), url: c.target_url ? String(c.target_url) : null,
+  }));
+  const ok = ['success', 'neutral', 'skipped'];
+  const failed = [
+    ...checks.filter(c => c.status === 'completed' && c.conclusion && !ok.includes(c.conclusion)).map(c => c.name),
+    ...statuses.filter(c => c.state === 'failure' || c.state === 'error').map(c => c.context),
+  ];
+  const done = checks.every(c => c.status === 'completed') && statuses.every(c => c.state !== 'pending');
+  const preview = statuses.find(c => /vercel|netlify|preview|deploy/i.test(c.context) && c.state === 'success' && c.url);
+  return { checks, statuses, done, failed, previewUrl: preview?.url || null };
+}

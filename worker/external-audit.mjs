@@ -13,9 +13,10 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { run } from './sandbox-process.mjs';
 import {
-  askJson, FILES_SCHEMA, REVIEW_SCHEMA, FILES_FORMAT_TEXT, REVIEW_FORMAT_TEXT, PROOF_INSTRUCTION, FIX_INSTRUCTION, REVIEW_INSTRUCTION, OWNER_RULES,
+  askJson, FILES_SCHEMA, REVIEW_SCHEMA, FILES_FORMAT_TEXT, REVIEW_FORMAT_TEXT, LOCK_INSTRUCTION, PROOF_INSTRUCTION, FIX_INSTRUCTION, REVIEW_INSTRUCTION, OWNER_RULES,
   ruleFileCandidates, testConvention, addTestsToScript, failingFindingIds,
 } from './external-audit-quality.mjs';
+import { browserCheck as realBrowserCheck, newBrowserErrors } from './external-audit-browser.mjs';
 import { patchThinkingConfig } from './generation-contract.mjs';
 
 export const AUDIT_LIMITS = Object.freeze({
@@ -54,16 +55,18 @@ export function validateAuditRequest(body) {
   if (!body || typeof body !== 'object') throw new Error('invalid_request');
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(body.auditId || '') || !/^[A-Za-z0-9-]{20,100}$/.test(body.nonce || '')) throw new Error('invalid_request');
   const source = body.source;
+  if (body.ownerRules !== undefined && (!Array.isArray(body.ownerRules) || body.ownerRules.length > 30 || body.ownerRules.some(r => typeof r !== 'string' || !r.trim() || r.length > 500))) throw new Error('invalid_rules');
+  const ownerRules = (body.ownerRules || []).map(r => r.trim());
   if (source?.type === 'github') {
     if (!OWNER.test(source.owner || '') || !REPO.test(source.repo || '') || ['.', '..'].includes(source.repo)) throw new Error('invalid_source');
     if (source.ref !== undefined && source.ref !== null && !REF.test(source.ref)) throw new Error('invalid_source');
-    return { auditId: body.auditId, nonce: body.nonce, source: { type: 'github', owner: source.owner, repo: source.repo, ref: source.ref || null } };
+    return { auditId: body.auditId, nonce: body.nonce, ownerRules, source: { type: 'github', owner: source.owner, repo: source.repo, ref: source.ref || null } };
   }
   if (source?.type === 'zip') {
     if (typeof source.zipBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(source.zipBase64)) throw new Error('invalid_source');
     if (Math.floor(source.zipBase64.length * 3 / 4) > AUDIT_LIMITS.zipBytes) throw new Error('zip_too_large');
     const fileName = String(source.fileName || 'projeto.zip').replace(/[^A-Za-z0-9._ -]/g, '_').slice(0, 120);
-    return { auditId: body.auditId, nonce: body.nonce, source: { type: 'zip', zipBase64: source.zipBase64, fileName } };
+    return { auditId: body.auditId, nonce: body.nonce, ownerRules, source: { type: 'zip', zipBase64: source.zipBase64, fileName } };
   }
   throw new Error('invalid_source');
 }
@@ -519,6 +522,53 @@ function trimContext(files, budget) {
   return out;
 }
 
+export const SPECIALISTS = Object.freeze([
+  { id: 'bugs', label: 'bugs', focus: 'bugs de logica, erros de tipos/build/testes, condicoes de corrida, tratamento de erro, datas e fusos', pattern: /(?:^|\/)(?:src|server|api|lib|app|functions)\// },
+  { id: 'seguranca', label: 'segurança', focus: 'seguranca: autenticacao, autorizacao, injecao, XSS, segredos expostos, CORS, validacao de entrada, regras do Firebase', pattern: /auth|login|admin|rules|middleware|api|server|security|token|session|permission/i },
+  { id: 'dados', label: 'dados/Firebase', focus: 'dados e banco: consultas, indices, regras do Firestore/Storage, transacoes, consistencia, limites de leitura', pattern: /firestore|firebase|store|db|database|model|rules|index|schema|sql|prisma|repository/i },
+  { id: 'desempenho', label: 'desempenho', focus: 'desempenho e escala: consultas em loop, N+1, vazamento de memoria, renders desnecessarios, timeouts, trabalho repetido', pattern: /service|store|query|hook|component|worker|cron|job|queue/i },
+  { id: 'acessibilidade', label: 'acessibilidade', focus: 'acessibilidade e interface: rotulos, foco, teclado, contraste, mensagens de erro para o usuario, estados de carregamento', pattern: /\.(?:tsx|jsx|vue|svelte|html|css)$/ },
+]);
+
+/** Junta os achados dos especialistas: tira duplicados (mesmo arquivo e titulo parecido) e renumera. */
+export function mergeSpecialistFindings(lists, max = 30) {
+  const order = { critica: 0, alta: 1, media: 2, baixa: 3 };
+  const key = f => `${f.file || '-'}|${String(f.title).toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 40)}`;
+  const seen = new Map();
+  for (const { specialist, findings } of lists) {
+    for (const f of findings) {
+      const k = key(f);
+      const prev = seen.get(k);
+      if (!prev || order[f.severity] < order[prev.severity]) seen.set(k, { ...f, specialist: prev?.specialist || specialist });
+    }
+  }
+  return [...seen.values()].sort((a, b) => order[a.severity] - order[b.severity]).slice(0, max)
+    .map((f, i) => ({ ...f, id: `A${String(i + 1).padStart(2, '0')}` }));
+}
+
+async function requestSpecialistFindings({ deps, model, known, files, root, diagnosticPaths, base }) {
+  const lists = []; const failures = []; const summaries = [];
+  for (const specialist of SPECIALISTS) {
+    const priority = new Set([...diagnosticPaths, ...files.map(f => f.path).filter(p => specialist.pattern.test(p))]);
+    const context = await buildContext(root, files, priority, 200_000);
+    try {
+      const result = await requestFindings({
+        generateContent: deps.generateContent, model, known, nextModel: deps.nextModel, onDiagnostic: deps.onDiagnostic, wait: deps.wait,
+        input: { ...base, specialist: specialist.focus, maxFindings: 10, files: context },
+      });
+      lists.push({ specialist: specialist.id, findings: result.findings });
+      if (result.summary) summaries.push(`${specialist.label}: ${result.summary}`);
+    } catch (error) {
+      failures.push(`${specialist.label} (${String(error.message).replace(/^findings_failed:/, '').slice(0, 160)})`);
+    }
+  }
+  if (!lists.length) throw new Error(`findings_failed:todos os especialistas falharam — ${failures.join('; ')}`);
+  const findings = mergeSpecialistFindings(lists);
+  const specialists = SPECIALISTS.map(s => ({ id: s.id, label: s.label, ok: lists.some(l => l.specialist === s.id), count: findings.filter(f => f.specialist === s.id).length }));
+  const summary = [summaries.slice(0, 3).join(' '), failures.length ? `Especialistas que não responderam: ${failures.join('; ')}.` : ''].filter(Boolean).join(' ').slice(0, 2000);
+  return { summary, findings, specialists };
+}
+
 async function buildContext(root, files, priorityPaths, budget = AUDIT_LIMITS.contextChars) {
   const chosen = [];
   let used = 0;
@@ -541,7 +591,7 @@ async function buildContext(root, files, priorityPaths, budget = AUDIT_LIMITS.co
 // ---------------------------------------------------------------------------
 const SEVERITY_LABEL = { critica: 'Crítica', alta: 'Alta', media: 'Média', baixa: 'Baixa' };
 
-export function buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified, notes, proven = [], undecided = [], proofTests = [] }) {
+export function buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified, notes, proven = [], undecided = [], proofTests = [], lockTests = [], browser = null }) {
   const statusOf = r => (r.skipped ? 'não executado' : r.passed ? '✅ passou' : `❌ falhou (código ${r.exitCode})`);
   const lines = [
     '## Auditoria completa — Froc IA', '',
@@ -551,6 +601,8 @@ export function buildReport({ sourceLabel, baseSha, plan, before, after, analysi
     `- **Implementado:** ${changedFiles.length} arquivo(s) alterado(s).`,
     `- **Testado:** ${verified ? 'sim — cada correção tem um teste-prova que falhava antes e passa depois, e todas as verificações rodaram de novo no executor isolado.' : 'não — o projeto não tem verificações automáticas que o executor consiga rodar. Revise com atenção.'}`,
     '- **Revisado:** cada arquivo alterado foi aprovado por um revisor independente (outra IA) que rejeita mudança de comportamento e de regra de negócio.',
+    `- **Comportamento travado:** ${lockTests.length ? `${lockTests.length} teste(s) registram como o código funcionava antes e continuam passando (${lockTests.map(t => `\`${t}\``).join(', ')}).` : 'não houve testes de caracterização para estes arquivos.'}`,
+    `- **Navegador:** ${browser?.applicable ? `o build foi aberto no Chromium (${browser.pages.length} página(s)) antes e depois; nenhum erro novo apareceu.` : `não testado (${browser?.reason || 'não se aplica'}).`}`,
     '- **Homologado / Produção:** ainda não. Isso acontece depois do merge e do deploy.', '',
     '### Verificações', '', '| Etapa | Comando | Antes | Depois |', '|---|---|---|---|',
   ];
@@ -640,27 +692,40 @@ export async function runExternalAudit(request, deps) {
     const failingBefore = before.filter(r => !r.passed && !r.skipped);
     emit({ type: 'checks_before', checks: before.map(r => checkSummary(r)) });
 
+    // Teste no navegador de verdade (antes de mexer): vira a referencia para comparar depois.
+    const browse = async () => {
+      try { return await (deps.browserCheck || (options => realBrowserCheck({ chromium: deps.chromium, ...options })))({ root }); }
+      catch (error) { return { applicable: false, pages: [], reason: `o navegador falhou (${String(error?.message || error).split('\n')[0].slice(0, 120)})` }; }
+    };
+    const buildOk = checks => !plan.checks.some(c => c.id === 'build') || checks.find(r => r.id === 'build')?.passed;
+    const browserBefore = Boolean(plan.install) && buildOk(before) ? await browse() : { applicable: false, pages: [], reason: plan.install ? 'o build não passou' : 'projeto sem build automático' };
+    emit({ type: 'browser_before', applicable: browserBefore.applicable, reason: browserBefore.reason || null, pages: browserBefore.pages.map(p => ({ path: p.path, errors: p.errors.length })) });
+    const browserRegression = async checks => {
+      if (!browserBefore.applicable || !buildOk(checks)) return [];
+      return newBrowserErrors(browserBefore, await browse());
+    };
+
     // 3. Regras do dono e do projeto (lidas antes de qualquer mudanca) e achados com evidencia
-    const rules = { dono: OWNER_RULES, projeto: [] };
+    const rules = { dono: [...OWNER_RULES, ...(request.ownerRules || []).map(r => `Regra do dono para este projeto: ${r}`)], projeto: [] };
     for (const p of ruleFileCandidates(files)) {
       const content = await readProjectText(root, p, 200_000);
       if (content) rules.projeto.push({ path: p, content: content.slice(0, 20_000) });
     }
     const diagnosticPaths = new Set(failingBefore.flatMap(r => pathsFromDiagnostics(r.output, known)));
     const context = await buildContext(root, files, diagnosticPaths);
-    const analysis = await requestFindings({
-      generateContent: deps.generateContent, model, known, nextModel: deps.nextModel, onDiagnostic: deps.onDiagnostic,
-      input: {
-        task: 'Auditoria completa de ponta a ponta. Liste os defeitos reais com evidencia. Respeite rules: o que for decisao do dono nao e defeito.',
+    // Especialistas separados: cada um olha o projeto pelo seu foco, com o contexto mais relevante para ele.
+    const analysis = await requestSpecialistFindings({
+      deps, model, known, files, root, diagnosticPaths,
+      base: {
+        task: 'Auditoria completa de ponta a ponta, no seu foco de especialista. Liste os defeitos reais com evidencia. Respeite rules: o que for decisao do dono nao e defeito.',
         rules,
         project: { source: sourceLabel, kind: plan.kind, notes: plan.notes },
         inventory: files.slice(0, AUDIT_LIMITS.inventoryPaths).map(f => f.path),
         inventoryTruncated: files.length > AUDIT_LIMITS.inventoryPaths,
         checks: before.map(({ id, command, exitCode, passed, skipped, output }) => ({ id, command, exitCode, passed, skipped: Boolean(skipped), output: passed ? '' : output })),
-        files: context,
       },
     });
-    emit({ type: 'findings', summary: analysis.summary, findings: analysis.findings });
+    emit({ type: 'findings', summary: analysis.summary, findings: analysis.findings, specialists: analysis.specialists });
 
     // 4. Do jeito do Claude: regras do dono, prova antes de corrigir, revisor independente.
     const ask = options => askJson({ generateContent: deps.generateContent, model, nextModel: deps.nextModel, wait: deps.wait, onDiagnostic: deps.onDiagnostic, ...options });
@@ -706,10 +771,12 @@ export async function runExternalAudit(request, deps) {
         for (const f of edits) { const p = safeProjectPath(f.path); await writeTracked(p, f.content); touched.push(p); }
         const merged = await recheck(touched.includes('package.json'));
         const stillFailing = merged.filter(r => !r.passed && !r.skipped).length;
-        if (regressed(merged).length || stillFailing >= failing.length) {
+        const browserNew = regressed(merged).length || stillFailing >= failing.length ? [] : await browserRegression(merged);
+        if (regressed(merged).length || stillFailing >= failing.length || browserNew.length) {
+          if (browserNew.length) feedback = [{ id: 'navegador', output: browserNew.map(e => `${e.path}: ${e.error}`).join('\n') }];
           for (const p of touched) await restore(p);
-          feedback = merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, output: r.output.slice(-3000) }));
-          rounds.push({ round, accepted: false, files: touched, message: regressed(merged).length ? `descartada porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}` : 'descartada: não resolveu o erro', checks: merged.map(r => checkSummary(r, 6)) });
+          if (!browserNew.length) feedback = merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, output: r.output.slice(-3000) }));
+          rounds.push({ round, accepted: false, files: touched, message: browserNew.length ? `descartada: erro novo no navegador (${browserNew[0].path}: ${browserNew[0].error})` : regressed(merged).length ? `descartada porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}` : 'descartada: não resolveu o erro', checks: merged.map(r => checkSummary(r, 6)) });
         } else {
           current = merged;
           rounds.push({ round, accepted: true, files: touched, message: answer.summary || 'corrige verificação que falhava', checks: merged.map(r => checkSummary(r, 6)) });
@@ -726,10 +793,11 @@ export async function runExternalAudit(request, deps) {
     const pkgOriginal = await readProjectText(root, 'package.json');
     const convention = testConvention(files, (() => { try { return JSON.parse(pkgOriginal || '{}')?.scripts?.test || ''; } catch { return ''; } })());
     const proofFiles = new Map(); // id -> caminho do teste-prova
+    const lockFiles = new Map(); // id -> caminho do teste que trava o comportamento atual
     const syncScript = async () => {
       if (!convention.explicitList || pkgOriginal === null) return;
       await restore('package.json');
-      const updated = addTestsToScript(pkgOriginal, [...proofFiles.values()]);
+      const updated = addTestsToScript(pkgOriginal, [...proofFiles.values(), ...lockFiles.values()]);
       if (updated) await writeTracked('package.json', updated);
     };
     if (actionable.length && !(verified && testCheck && testsGreen)) {
@@ -772,6 +840,40 @@ export async function runExternalAudit(request, deps) {
       }
       emit({ type: 'proof', proven: proven.map(pick), unproven: actionable.filter(f => !provedIds.includes(f.id)).map(pick), tests: [...proofFiles.values()] });
 
+      // Trava o comportamento atual dos arquivos que vao mudar: esses testes passam agora e
+      // precisam continuar passando depois da correcao (so o defeito provado pode mudar).
+      if (proven.length) {
+        const lockPaths = Object.fromEntries(proven.map(f => [f.id, convention.pathFor(`trava-${f.id}`)]));
+        let lockAnswer = null;
+        try {
+          lockAnswer = await ask({ label: 'lock', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: LOCK_INSTRUCTION, input: {
+            rules, provenFindings: proven, lockPaths, testScript: { folder: convention.dir, extension: convention.ext },
+            exampleTests: await sourcesOf(convention.examples), sourceFiles: await sourcesOf([...new Set(proven.map(f => f.file))]) } });
+        } catch (error) {
+          notes.push(`Não consegui gerar os testes que travam o comportamento atual (${String(error.message).slice(0, 160)}).`);
+        }
+        for (const f of lockAnswer?.files || []) {
+          const id = String(f?.findingId || '').toUpperCase().replace(/^TRAVA-/, '');
+          if (lockPaths[id] && safeProjectPath(f.path) === lockPaths[id] && typeof f.content === 'string' && !known.has(lockPaths[id])) {
+            await writeTracked(lockPaths[id], f.content);
+            lockFiles.set(id, lockPaths[id]);
+          }
+        }
+        await syncScript();
+        let dropped = 0;
+        if (lockFiles.size) {
+          const run = await recheck(false);
+          const brokeOthers = run.filter(r => r.id !== 'test' && !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
+          const lockIds = [...lockFiles.keys()].map(id => `TRAVA-${id}`);
+          const failing = brokeOthers.length ? lockIds : failingFindingIds(run.find(r => r.id === 'test')?.output || '', lockIds);
+          for (const id of [...lockFiles.keys()]) {
+            if (failing.includes(`TRAVA-${id}`)) { await restore(lockFiles.get(id)); lockFiles.delete(id); dropped++; }
+          }
+          await syncScript();
+        }
+        emit({ type: 'lock', tests: [...lockFiles.values()], dropped });
+      }
+
       // Corrige so o que foi provado, ate os testes-prova passarem sem quebrar nada.
       if (proven.length) {
         const allowedList = [...new Set(proven.map(f => f.file))];
@@ -780,7 +882,7 @@ export async function runExternalAudit(request, deps) {
           let fix;
           try {
             fix = await ask({ label: 'fix', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: FIX_INSTRUCTION, input: {
-              rules, provenFindings: proven, allowedPaths: allowedList, proofTests: await sourcesOf([...proofFiles.values()]), feedback,
+              rules, provenFindings: proven, allowedPaths: allowedList, proofTests: await sourcesOf([...proofFiles.values()]), lockTests: await sourcesOf([...lockFiles.values()]), feedback,
               files: await sourcesOf(allowedList), context: context.filter(c => !allowedList.includes(c.path)).slice(0, 15) } });
           } catch (error) { rounds.push({ round: rounds.length + 1, accepted: false, files: [], message: `a IA não devolveu correção (${String(error.message).slice(0, 120)})` }); emit({ type: 'round', ...rounds.at(-1) }); break; }
           const edits = (fix?.files || []).filter(f => typeof f?.content === 'string' && allowedList.includes(safeProjectPath(f.path)));
@@ -789,32 +891,39 @@ export async function runExternalAudit(request, deps) {
           for (const f of edits) { const p = safeProjectPath(f.path); await writeTracked(p, f.content); touched.push(p); }
           const merged = await recheck(false);
           const testOk = merged.find(r => r.id === 'test')?.passed;
-          if (testOk && !regressed(merged).length) {
+          const browserNew = testOk && !regressed(merged).length ? await browserRegression(merged) : [];
+          if (testOk && !regressed(merged).length && !browserNew.length) {
             current = merged; fixed = true;
             rounds.push({ round: rounds.length + 1, accepted: true, files: touched, message: `${fix.summary || 'corrige os defeitos provados'} — os testes-prova agora passam`, checks: merged.map(r => checkSummary(r, 6)) });
           } else {
             for (const p of touched) await restore(p);
-            feedback = merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, output: r.output.slice(-3000) }));
-            rounds.push({ round: rounds.length + 1, accepted: false, files: touched, message: testOk ? `descartada porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}` : 'descartada: os testes-prova continuaram falhando', checks: merged.map(r => checkSummary(r, 6)) });
+            feedback = browserNew.length ? [{ id: 'navegador', output: browserNew.map(e => `${e.path}: ${e.error}`).join('\n') }] : merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, output: r.output.slice(-3000) }));
+            rounds.push({ round: rounds.length + 1, accepted: false, files: touched, message: browserNew.length ? `descartada: erro novo no navegador (${browserNew[0].path}: ${browserNew[0].error})` : testOk ? `descartada porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}` : 'descartada: os testes-prova continuaram falhando', checks: merged.map(r => checkSummary(r, 6)) });
           }
           emit({ type: 'round', ...rounds.at(-1) });
         }
         if (!fixed) {
-          for (const f of proven.splice(0)) { undecided.push({ ...pick(f), reason: 'provado, mas a correção automática não passou nos testes' }); const p = proofFiles.get(f.id); if (p) { await restore(p); proofFiles.delete(f.id); } }
+          for (const f of proven.splice(0)) { undecided.push({ ...pick(f), reason: 'provado, mas a correção automática não passou nos testes' }); const p = proofFiles.get(f.id); if (p) { await restore(p); proofFiles.delete(f.id); } const l = lockFiles.get(f.id); if (l) { await restore(l); lockFiles.delete(f.id); } }
           await syncScript();
         }
       }
     }
 
     // 4c. Revisor independente: cada arquivo de codigo alterado e julgado por outra IA.
-    const reviewable = [...changed.keys()].filter(p => p !== 'package.json' && ![...proofFiles.values()].includes(p));
+    const reviewable = [...changed.keys()].filter(p => p !== 'package.json' && ![...proofFiles.values(), ...lockFiles.values()].includes(p));
     if (reviewable.length) {
-      let review = null;
+      let review = null; let reviewer = null;
       try {
-        review = await ask({ label: 'review', schema: REVIEW_SCHEMA, format: REVIEW_FORMAT_TEXT, instruction: REVIEW_INSTRUCTION, maxOutputTokens: 16_384, input: {
+        const reviewInput = {
           rules, provenFindings: [...proven, ...rounds.filter(r => r.accepted).map(r => ({ title: r.message }))],
           changes: await Promise.all(reviewable.map(async p => ({ path: p, before: changed.get(p), after: await readProjectText(root, p, 1_000_000) }))),
-          proofTests: await sourcesOf([...proofFiles.values()]) } });
+          proofTests: await sourcesOf([...proofFiles.values()]), lockTests: await sourcesOf([...lockFiles.values()]) };
+        // Revisor de outra empresa quando configurado (mais independente); senao, outra chamada do Gemini.
+        if (deps.externalReviewer) {
+          try { review = await deps.externalReviewer(reviewInput); reviewer = deps.externalReviewerName || 'revisor externo'; }
+          catch (error) { notes.push(`O revisor externo falhou (${String(error.message).slice(0, 120)}); a revisão foi feita pelo Gemini.`); }
+        }
+        if (!review) { review = await ask({ label: 'review', schema: REVIEW_SCHEMA, format: REVIEW_FORMAT_TEXT, instruction: REVIEW_INSTRUCTION, maxOutputTokens: 16_384, model: deps.reviewModel || model, input: reviewInput }); reviewer = 'Gemini'; }
       } catch (error) {
         notes.push(`O revisor independente não respondeu (${String(error.message).slice(0, 120)}); por segurança, nenhuma correção foi mantida.`);
       }
@@ -826,18 +935,20 @@ export async function runExternalAudit(request, deps) {
         for (const f of proven.filter(x => x.file === p)) {
           undecided.push({ ...pick(f), reason: `revisor rejeitou a correção: ${reason}` });
           const t = proofFiles.get(f.id); if (t) { await restore(t); proofFiles.delete(f.id); }
+          const l = lockFiles.get(f.id); if (l) { await restore(l); lockFiles.delete(f.id); }
         }
         for (let i = proven.length - 1; i >= 0; i--) if (proven[i].file === p) proven.splice(i, 1);
       }
-      emit({ type: 'review', approved: reviewable.filter(p => !rejected.includes(p)), rejected: rejected.map(p => ({ path: p, reason: verdicts.get(p)?.reason || 'sem aprovação do revisor' })) });
+      emit({ type: 'review', reviewer, approved: reviewable.filter(p => !rejected.includes(p)), rejected: rejected.map(p => ({ path: p, reason: verdicts.get(p)?.reason || 'sem aprovação do revisor' })) });
       if (rejected.length) {
         await syncScript();
         if (changed.size) {
           const merged = await recheck(false);
-          if (regressed(merged).length || merged.some(r => r.id === 'test' && !r.passed && before.find(b => b.id === 'test')?.passed)) {
+          const broken = regressed(merged).length || merged.some(r => r.id === 'test' && !r.passed && before.find(b => b.id === 'test')?.passed);
+          if (broken || (await browserRegression(merged)).length) {
             for (const p of [...changed.keys()]) await restore(p);
             for (const f of proven.splice(0)) undecided.push({ ...pick(f), reason: 'sem as partes rejeitadas, as verificações não passaram' });
-            proofFiles.clear();
+            proofFiles.clear(); lockFiles.clear();
             notes.push('Depois de tirar o que o revisor rejeitou, as verificações não passaram: nada foi mantido.');
             current = before;
           } else current = merged;
@@ -845,7 +956,10 @@ export async function runExternalAudit(request, deps) {
       }
     }
     // So entra codigo de projeto junto com a prova: teste-prova sozinho nao vai para o PR.
-    if (!reviewable.some(p => changed.has(p)) && proofFiles.size) { for (const p of [...proofFiles.values()]) await restore(p); proofFiles.clear(); await syncScript(); }
+    if (!reviewable.some(p => changed.has(p)) && (proofFiles.size || lockFiles.size)) {
+      for (const p of [...proofFiles.values(), ...lockFiles.values()]) await restore(p);
+      proofFiles.clear(); lockFiles.clear(); await syncScript();
+    }
 
     // 5. Resultado: arquivos completos para o Pull Request
     const resultFiles = [];
@@ -868,9 +982,10 @@ export async function runExternalAudit(request, deps) {
       status: 'completed', sourceLabel, summary: analysis.summary, findings: analysis.findings, bySeverity,
       checksBefore: before.map(r => checkSummary(r)), checksAfter: after.map(r => checkSummary(r)),
       rounds, changedFiles, files: resultFiles, baseSha, defaultBranch, verified: isVerified,
-      proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()],
+      proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()],
+      browser: { applicable: browserBefore.applicable, reason: browserBefore.reason || null, pages: browserBefore.pages.length },
       commitMessage: `fix: correcoes provadas da auditoria Froc IA (${proven.length} defeitos com teste, ${changedFiles.length} arquivos)`,
-      report: buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified: isVerified, notes, proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()] }),
+      report: buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified: isVerified, notes, proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()], browser: browserBefore }),
       notes: [...(plan.notes || []), ...notes],
     };
   } finally {

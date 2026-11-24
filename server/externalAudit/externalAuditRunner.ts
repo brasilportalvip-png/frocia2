@@ -6,7 +6,7 @@ import {
   type ExternalAuditDoc,
   type ExternalAuditService,
 } from './externalAuditService.js';
-import { formatAuditEvent, formatAuditFailed, formatAuditFinished } from './externalAuditMessages.js';
+import { formatAuditEvent, formatAuditFailed, formatAuditFinished, formatCiResult } from './externalAuditMessages.js';
 
 /**
  * Lado do GitHub Actions: lê a fila `external_audits`, entrega cada pedido ao
@@ -23,6 +23,8 @@ export interface ExternalAuditRunnerDeps {
   sleep?: (ms: number) => Promise<void>;
   log?: (line: Record<string, unknown>) => void;
   pollMs?: number;
+  ciPollMs?: number;
+  ciWaitMs?: number;
 }
 
 const LEASE_MS = 55 * 60_000;
@@ -125,10 +127,13 @@ export class ExternalAuditRunner {
       source = { type: 'zip', zipBase64: zip.toString('base64'), fileName: doc.source.fileName };
     }
 
-    let started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source });
+    // Regras que o dono salvou pela conversa para este projeto.
+    const repoName = doc.source.type === 'github' ? doc.source.repo : doc.target?.repo;
+    const ownerRules = repoName ? (await this.service.rulesFor(doc.uid, repoName)).slice(0, 30) : [];
+    let started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source, ownerRules });
     while (started.status === 429 && this.service.now() < deadline - 60_000) {
       await this.sleep(15_000);
-      started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source });
+      started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source, ownerRules });
     }
     if (started.status >= 400 || !started.payload.jobId) return fail(started.payload.message || 'o executor recusou o pedido.');
     if (started.payload.nonce !== nonce || started.payload.auditId !== doc.id) return fail('a resposta do executor não corresponde ao pedido.');
@@ -173,6 +178,7 @@ export class ExternalAuditRunner {
       proven: Array.isArray(payload.proven) ? payload.proven.slice(0, 20) : [], undecided: Array.isArray(payload.undecided) ? payload.undecided.slice(0, 40) : [],
     }));
     this.log({ auditId: doc.id, status: 'completed', findings: result.findingsCount, changedFiles: result.changedFiles.length, pr: pr?.url || null });
+    if (pr?.url) await this.watchChecks({ ...completed, pr }, deadline);
     return 'completed';
   }
 
@@ -191,10 +197,31 @@ export class ExternalAuditRunner {
     catch (error) { this.log({ auditId: doc.id, status: 'message_failed', message: error instanceof Error ? error.message : String(error) }); }
   }
 
+  /** Espera o CI e o preview do PR e conta na conversa se pode dar Merge. */
+  async watchChecks(doc: ExternalAuditDoc, deadline: number): Promise<void> {
+    const limit = Math.min(this.service.now() + (this.deps.ciWaitMs ?? 20 * 60_000), deadline - 2 * 60_000);
+    const startedAt = this.service.now();
+    let last = null as Awaited<ReturnType<ExternalAuditService['pullRequestChecks']>>;
+    for (;;) {
+      try { last = await this.service.pullRequestChecks(doc); }
+      catch (error) { this.log({ auditId: doc.id, status: 'ci_check_failed', message: error instanceof Error ? error.message : String(error) }); }
+      const nothingYet = last && !last.checks.length && !last.statuses.length;
+      // O GitHub leva um tempo para registrar o CI: sem nada por 4 minutos, o projeto não tem CI.
+      const settled = last && ((!nothingYet && last.done) || (nothingYet && this.service.now() - startedAt >= 4 * 60_000) || last.failed.length > 0);
+      if (settled || this.service.now() >= limit) break;
+      await this.sleep(this.deps.ciPollMs ?? 30_000);
+    }
+    if (!last) return;
+    await this.say(doc, formatCiResult({ prNumber: doc.pr?.number || null, prUrl: doc.pr?.url || null, checks: last.checks, statuses: last.statuses,
+      failed: last.failed, previewUrl: last.previewUrl, timedOut: !last.done && !last.failed.length && (last.checks.length + last.statuses.length) > 0 }));
+  }
+
   /** Processa a fila em ordem até esvaziar ou acabar o tempo da execução. */
   async drain(deadline: number): Promise<number> {
     const runId = randomUUID();
     let processed = 0;
+    // Auditorias semanais vencidas entram na fila antes.
+    await this.service.enqueueDueSchedules().catch(error => this.log({ status: 'schedule_failed', message: error instanceof Error ? error.message : String(error) }));
     while (this.service.now() < deadline - 5 * 60_000) {
       const [next] = await this.pending();
       if (!next) break;

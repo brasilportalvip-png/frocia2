@@ -9,6 +9,7 @@ import {
   planChecks,
   readZipEntries,
   runExternalAudit,
+  mergeSpecialistFindings,
   validateAuditRequest,
   validateFindings,
   requestFindings,
@@ -71,7 +72,7 @@ function memoryDb() {
 }
 
 /** GitHub falso: guarda as chamadas e responde como a API REST. */
-function fakeGithub(options: { existingPr?: boolean; refExists?: boolean; pulls?: any[] } = {}) {
+function fakeGithub(options: { existingPr?: boolean; refExists?: boolean; pulls?: any[]; checks?: any[] } = {}) {
   const calls: Array<{ method: string; path: string; body: any }> = [];
   let blob = 0;
   const api: GithubApi = async (method, p, body) => {
@@ -85,6 +86,8 @@ function fakeGithub(options: { existingPr?: boolean; refExists?: boolean; pulls?
     if (method === 'POST' && p.endsWith('/git/commits')) return { status: 201, json: { sha: 'd'.repeat(40) } };
     if (method === 'POST' && p.endsWith('/git/refs')) return options.refExists ? { status: 422, json: { message: 'Reference already exists' } } : { status: 201, json: {} };
     if (method === 'PATCH' && p.includes('/git/refs/heads/')) return { status: 200, json: {} };
+    if (method === 'GET' && p.includes('/check-runs')) return { status: 200, json: { check_runs: options.checks ?? [{ name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://github.com/dono/app/runs/1' }] } };
+    if (method === 'GET' && /\/commits\/[a-f0-9]{40}\/status$/.test(p)) return { status: 200, json: { statuses: [{ context: 'Vercel', state: 'success', target_url: 'https://app-git-froc.vercel.app' }] } };
     if (method === 'GET' && p.includes('/pulls?state=open')) return { status: 200, json: options.existingPr ? [{ number: 3, html_url: 'https://github.com/dono/app/pull/3' }] : [] };
     if (method === 'GET' && p.includes('/pulls?state=all')) return { status: 200, json: options.pulls || [] };
     if (method === 'POST' && p.endsWith('/pulls')) return { status: 201, json: { number: 7, html_url: 'https://github.com/dono/app/pull/7' } };
@@ -123,6 +126,8 @@ describe('auditoria externa: executor isolado', () => {
       { type: 'zip', zipBase64: 'não é base64' },
       { type: 'ftp' },
     ]) expect(() => validateAuditRequest({ ...base, source })).toThrow();
+    expect(validateAuditRequest({ ...base, ownerRules: [' corrida volta em 30 min '], source: { type: 'github', owner: 'dono', repo: 'app' } }).ownerRules).toEqual(['corrida volta em 30 min']);
+    expect(() => validateAuditRequest({ ...base, ownerRules: ['x'.repeat(501)], source: { type: 'github', owner: 'dono', repo: 'app' } })).toThrow('invalid_rules');
   });
 
   it('lê ZIP com pasta raiz, descarta node_modules, .git, fuga de pasta e links simbólicos', () => {
@@ -230,7 +235,8 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
     { severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma subtrai', evidence: 'a - b', recommendation: 'usar a + b' },
     { severity: 'alta', category: 'seguranca', file: 'src/recibo.js', line: 2, title: 'Recibo inseguro', evidence: 'window.open', recommendation: 'trocar' },
   ];
-  function deps(options: { fix?: Array<{ path: string; content: string }>; review?: 'aprovar' | 'rejeitar'; proofs?: Array<{ findingId: string; path: string; content: string }> } = {}) {
+  function deps(options: { fix?: Array<{ path: string; content: string }>; review?: 'aprovar' | 'rejeitar'; proofs?: Array<{ findingId: string; path: string; content: string }>;
+    browserAfterError?: string; externalReviewer?: boolean } = {}) {
     const calls: any[] = []; const events: any[] = []; const prompts: any[] = [];
     const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
       calls.push({ command, args, extraEnv, isolated });
@@ -238,6 +244,8 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
       const read = (p: string) => { try { return readFileSync(path.join(cwd, p), 'utf8'); } catch { return ''; } };
       let ok = true; let out = '';
       if (args[1] === 'test' && read('tests/froc-prova-a01.test.js') && !read('src/soma.js').includes('a + b')) { ok = false; out = 'not ok 1 - A01: soma soma\n  AssertionError: 5 !== -1'; }
+      // Teste que trava o comportamento atual: quebra se a correção mexer além do defeito (ex.: Math.abs).
+      if (args[1] === 'test' && read('tests/froc-prova-trava-a01.test.js') && read('src/soma.js').includes('Math.abs')) { ok = false; out += '\nnot ok 2 - TRAVA-A01: negativos continuam negativos'; }
       if (args[1] === 'build') ok = read('src/build.txt').startsWith('ok');
       return { exitCode: ok ? 0 : 1, stdout: Buffer.from(''), stderr: Buffer.from(out), startedAt: '', completedAt: '', durationMs: 1 };
     };
@@ -246,6 +254,7 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
       prompts.push(request);
       const sys = String(request.config.systemInstruction);
       if (sys.includes('comite de auditoria')) return answer({ summary: 'Dois achados.', findings });
+      if (sys.includes('CARACTERIZACAO')) return answer({ summary: 'trava', files: [{ findingId: 'A01', path: 'tests/froc-prova-trava-a01.test.js', content: "test('TRAVA-A01: negativos', () => expect(soma(-1, -1)).toBe(-2));" }] });
       if (sys.includes('engenheiro de testes')) return answer({ summary: 'provas', files: options.proofs ?? [
         { findingId: 'A01', path: 'tests/froc-prova-a01.test.js', content: "test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" },
         { findingId: 'A02', path: 'tests/froc-prova-a02.test.js', content: "test('A02: recibo', () => expect(abre()).toBe(1));" }] });
@@ -253,7 +262,15 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
       if (sys.includes('revisor independente')) return answer({ files: [{ path: 'src/soma.js', verdict: options.review ?? 'aprovar', reason: options.review === 'rejeitar' ? 'muda o comportamento além do defeito' : 'corrige exatamente o defeito' }] });
       throw new Error('pedido inesperado');
     };
-    return { calls, events, prompts, deps: { runner, generateContent, emit: (e: any) => events.push(e), ownership: async () => undefined, fileOwnership: async () => undefined, cleanup: async () => 0, wait: async () => undefined, model: 'gemini-test' } };
+    let browserRuns = 0;
+    const browserCheck = async ({ root }: any) => {
+      browserRuns++;
+      const fixed = readFileSync(path.join(root, 'src/soma.js'), 'utf8').includes('a + b');
+      return { applicable: true, pages: [{ path: '/', errors: fixed && options.browserAfterError ? [options.browserAfterError] : [] }] };
+    };
+    const externalReviewer = options.externalReviewer ? async (input: any) => ({ files: input.changes.map((c: any) => ({ path: c.path, verdict: 'aprovar', reason: 'ok pelo Claude' })) }) : undefined;
+    return { calls, events, prompts, browserRuns: () => browserRuns, deps: { runner, generateContent, browserCheck, externalReviewer, externalReviewerName: 'Claude (Anthropic)',
+      emit: (e: any) => events.push(e), ownership: async () => undefined, fileOwnership: async () => undefined, cleanup: async () => 0, wait: async () => undefined, model: 'gemini-test' } };
   }
   const request = () => ({ auditId: 'audit12345', nonce: 'n'.repeat(24), source: { type: 'zip', zipBase64: project().toString('base64'), fileName: 'demo.zip' } });
 
@@ -262,10 +279,15 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
     const result = await runExternalAudit(request(), d);
     expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
     expect(result.undecided.map((f: any) => [f.id, f.reason])).toEqual([['A02', 'o teste não mostrou o defeito: pode não ser defeito']]);
-    expect(result.files.map((f: any) => f.path).sort()).toEqual(['src/soma.js', 'tests/froc-prova-a01.test.js']);
+    expect(result.files.map((f: any) => f.path).sort()).toEqual(['src/soma.js', 'tests/froc-prova-a01.test.js', 'tests/froc-prova-trava-a01.test.js']);
+    expect(result.lockTests).toEqual(['tests/froc-prova-trava-a01.test.js']);
     expect(result.files.some((f: any) => f.path === 'src/recibo.js')).toBe(false);
     expect(result.verified).toBe(true);
-    expect(events.map(e => e.type)).toEqual(['source', 'checks_before', 'findings', 'proof_start', 'proof', 'round', 'review']);
+    expect(events.map(e => e.type)).toEqual(['source', 'checks_before', 'browser_before', 'findings', 'proof_start', 'proof', 'lock', 'round', 'review']);
+    // 5 especialistas responderam os mesmos 2 achados: sem duplicados.
+    expect(prompts.filter(p => String(p.config.systemInstruction).includes('comite de auditoria')).length).toBe(5);
+    expect(result.findings).toHaveLength(2);
+    expect(events.find(e => e.type === 'review').reviewer).toBe('Gemini');
     expect(result.report).toContain('### Precisa da sua decisão (1)');
     // As regras do dono vão em todos os pedidos e o projeto roda sempre isolado, sem variáveis herdadas.
     expect(prompts.every(p => JSON.parse(p.contents[0].text).rules?.dono?.length > 0)).toBe(true);
@@ -287,6 +309,36 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
     const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
     expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('provado, mas a correção automática não passou nos testes');
+  });
+
+  it('correção que muda comportamento além do defeito quebra o teste de trava e é desfeita', async () => {
+    const { deps: d } = deps({ fix: [{ path: 'src/soma.js', content: 'export const soma = (a, b) => Math.abs(a + b);\n' }] });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('provado, mas a correção automática não passou nos testes');
+  });
+
+  it('erro novo no navegador depois da correção desfaz a correção', async () => {
+    const { deps: d, browserRuns } = deps({ browserAfterError: 'erro na página: recibo quebrou' });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
+    expect(result.rounds[0].message).toMatch(/erro novo no navegador \(\/: erro na página: recibo quebrou\)/);
+    expect(browserRuns()).toBeGreaterThan(1);
+  });
+
+  it('com revisor de outra empresa configurado, é ele quem revisa', async () => {
+    const { events, deps: d } = deps({ externalReviewer: true });
+    const result = await runExternalAudit(request(), d);
+    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
+    expect(events.find(e => e.type === 'review').reviewer).toBe('Claude (Anthropic)');
+  });
+
+  it('especialistas: junta achados repetidos e mantém a gravidade maior', () => {
+    const merged = mergeSpecialistFindings([
+      { specialist: 'bugs', findings: [{ id: 'A01', severity: 'media', file: 'a.ts', title: 'Soma errada!', category: 'bug' }] },
+      { specialist: 'seguranca', findings: [{ id: 'A01', severity: 'critica', file: 'a.ts', title: 'soma errada', category: 'bug' }, { id: 'A02', severity: 'baixa', file: 'b.ts', title: 'outro', category: 'qualidade' }] },
+    ]);
+    expect(merged.map((f: any) => [f.id, f.severity, f.file])).toEqual([['A01', 'critica', 'a.ts'], ['A02', 'baixa', 'b.ts']]);
   });
 
   it('acrescenta o teste-prova ao script "test" que lista arquivos, sem reformatar o package.json', () => {
@@ -358,6 +410,33 @@ describe('auditoria externa: tudo pela conversa', () => {
     const other = makeService();
     expect(await externalAuditReply(other.service, { ...admin, prompt: 'já faz 20 minutos e nada' })).toBeNull();
     expect(await externalAuditReply(service, { ...admin, prompt: 'qual a capital da França?' })).toBeNull();
+  });
+
+  it('regras do dono pela conversa: salva, lista e apaga, só para projeto já auditado', async () => {
+    const { service } = makeService();
+    expect(await externalAuditReply(service, { ...admin, prompt: 'regra do app: corrida aceita volta em 30 minutos' })).toBeNull(); // projeto desconhecido: chat normal
+    await externalAuditReply(service, { ...admin, prompt: 'faça uma auditoria completa em https://github.com/dono/app' });
+    expect(await externalAuditReply(service, { ...admin, prompt: 'regra do app: corrida aceita volta em 30 minutos' })).toMatch(/Regra salva para o app.*\n1\. corrida aceita volta em 30 minutos/s);
+    await externalAuditReply(service, { ...admin, prompt: 'regra do app: não existe encerramento de 48h' });
+    expect(await externalAuditReply(service, { ...admin, prompt: 'quais são as regras do app?' })).toMatch(/1\. corrida.*\n2\. não existe encerramento de 48h/s);
+    expect(await externalAuditReply(service, { ...admin, prompt: 'apague a regra 1 do app' })).toMatch(/Apaguei a regra "corrida aceita volta em 30 minutos"/);
+    expect(await service.rulesFor('admin1', 'app')).toEqual(['não existe encerramento de 48h']);
+  });
+
+  it('auditoria semanal: liga pela conversa, a fila cria a próxima sozinha e dá para desligar', async () => {
+    const { service, rows, messages } = makeService();
+    const reply = await externalAuditReply(service, { ...admin, prompt: 'audite https://github.com/dono/app toda semana' });
+    expect(reply).toMatch(/Auditoria semanal ligada/);
+    expect(rows.get('external_audits')!.size).toBe(1);
+    expect(await service.enqueueDueSchedules()).toBe(0); // acabou de rodar
+    const [schedule] = await service.schedules('admin1');
+    await service.deps.db.collection('external_audit_schedules').doc(schedule.id).update({ lastQueuedAt: -8 * 86_400_000 });
+    expect(await service.enqueueDueSchedules()).toBe(1);
+    expect(rows.get('external_audits')!.size).toBe(2);
+    expect(messages().at(-1)!.content).toMatch(/Auditoria semanal de dono\/app começando/);
+    expect(await externalAuditReply(service, { ...admin, prompt: 'auditorias agendadas' })).toMatch(/dono\/app/);
+    expect(await externalAuditReply(service, { ...admin, prompt: 'pare a auditoria semanal do app' })).toMatch(/Desliguei/);
+    expect(await service.schedules('admin1')).toEqual([]);
   });
 
   it('ZIP: guarda o arquivo, audita e pede o repositório para abrir o PR', async () => {
@@ -436,26 +515,31 @@ describe('auditoria externa: andamento ao vivo na conversa', () => {
       { type: 'findings', summary: 'Soma errada.', findings: [{ id: 'A01', severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma subtrai' }] },
       { type: 'round', round: 1, accepted: true, files: ['src/soma.js'], message: 'fix: soma — agora passam: test', checks: [{ id: 'test', command: 'npm test', passed: true, exitCode: 0 }] },
     ];
-    let polls = 0; let nonce = '';
+    let polls = 0; let nonce = ''; let sentRules: string[] = [];
     const fetcher = signedWorker((_url, body) => {
-      if (body) { nonce = body.nonce; return { status: 200, payload: { status: 'running', jobId: 'job1', nonce, auditId: queued.id, events: events.slice(0, 1) } }; }
+      if (body) { nonce = body.nonce; sentRules = body.ownerRules; return { status: 200, payload: { status: 'running', jobId: 'job1', nonce, auditId: queued.id, events: events.slice(0, 1) } }; }
       polls++;
       if (polls === 1) return { status: 200, payload: { status: 'running', nonce, auditId: queued.id, events: events.slice(0, 3) } };
       return { status: 200, payload: { status: 'completed', nonce, auditId: queued.id, events, summary: 'Soma errada.', findings: [{}], bySeverity: { alta: 1 },
         checksAfter: [{ id: 'test', command: 'npm test', passed: true, exitCode: 0 }], files: [{ path: 'src/soma.js', content: 'export const soma = (a, b) => a + b;\n' }],
         baseSha: 'a'.repeat(40), verified: true, report: '## Auditoria', commitMessage: 'fix: auditoria' } };
     });
+    await ctx.service.addRule('admin1', 'app', 'corrida aceita volta em 30 minutos');
     const runner = new ExternalAuditRunner({ service: ctx.service, workerUrl: 'http://w', workerToken: 't', signingSecret: secret, fetch: fetcher, sleep: async () => undefined, log: () => undefined });
     expect(await runner.drain(Date.now() + 60 * 60_000)).toBe(1);
+    expect(sentRules).toEqual(['corrida aceita volta em 30 minutos']);
 
     const texts = ctx.messages().filter(m => m.origin === 'external_audit' && m.role === 'assistant').map(m => m.content as string);
-    expect(texts.length).toBe(4 + 1); // 4 etapas + mensagem final (a resposta ao pedido é gravada pelo ExternalAuditChatService)
+    expect(texts.length).toBe(4 + 2); // 4 etapas + final + resultado do CI do PR (a resposta ao pedido é gravada pelo ExternalAuditChatService)
+    expect(texts[5]).toMatch(/CI do PR #7 verde/);
+    expect(texts[5]).toContain('https://app-git-froc.vercel.app');
+    expect(texts[5]).toContain('merge ok');
     expect(texts[0]).toContain('Baixei **dono/app**');
     expect(texts[1]).toContain('❌ falhou');
     expect(texts[2]).toContain('Achei 1 problema');
     expect(texts[3]).toContain('Rodada 1 de correção aceita');
     expect(texts[4]).toContain('Abri o Pull Request #7');
-    expect(texts[4]).toContain('merge ok');
+    expect(texts[4]).toContain('esperar o CI');
     expect(ctx.messages().every(m => m.conversationId === 'conv1' && m.userId === 'admin1')).toBe(true);
     const done = ctx.rows.get('external_audits')!.get(queued.id) as ExternalAuditDoc;
     expect(done).toMatchObject({ status: 'completed', pr: { number: 7 } });

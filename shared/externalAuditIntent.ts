@@ -56,7 +56,8 @@ export function isAuditStatusQuestion(text: string): boolean {
  * Evita que o chat a desvie para o editor de código, o importador ou o criador de projetos.
  */
 export function isAuditConversationMessage(text: string): boolean {
-  return Boolean(auditRequestUrls(text)?.sourceUrl) || isMergeOkCommand(text) || isOpenPullRequestCommand(text) || isAuditStatusQuestion(text);
+  return Boolean(auditRequestUrls(text)?.sourceUrl) || isMergeOkCommand(text) || isOpenPullRequestCommand(text) || isAuditStatusQuestion(text) ||
+    Boolean(parseRuleCommand(text)) || Boolean(parseScheduleCommand(text));
 }
 
 const FOLLOW_UP = /^(?:ok+|okay|blz|beleza|certo|ta bom|ta|tudo bem|show|perfeito|valeu|obrigad[oa]|aguardando|esperando|to esperando|estou esperando|e ai|e agora|e entao|cade|cade o resultado|e o resultado|ja foi|terminou|acabou|\?+|\.+)[\s!?.]*$/;
@@ -73,4 +74,44 @@ const WAITING_TALK = /\b(?:auditoria|executor|actions|esperando|espera|aguard\w*
 export function isAuditWaitingTalk(text: string): boolean {
   const normalized = normalize(text || '');
   return normalized.split(/\s+/).length <= 30 && WAITING_TALK.test(normalized);
+}
+
+// ---------------------------------------------------------------------------
+// Regras do dono por projeto e auditoria semanal (tudo pela conversa)
+// ---------------------------------------------------------------------------
+export type RuleCommand =
+  | { action: 'add'; repo: string; text: string }
+  | { action: 'list'; repo: string }
+  | { action: 'delete'; repo: string; index: number };
+
+const REPO_NAME = '([A-Za-z0-9][A-Za-z0-9._-]{0,99})';
+
+/** "regra do froc-x-uber: corrida aceita volta em 30 minutos", "regras do froc-x-uber", "apague a regra 2 do froc-x-uber". */
+export function parseRuleCommand(text: string): RuleCommand | null {
+  const raw = (text || '').trim();
+  const add = raw.match(new RegExp(`^(?:nova\\s+)?regra\\s+(?:do|da|de|para|pro|no|na)\\s+(?:projeto\\s+)?${REPO_NAME}\\s*[:\\-–—]\\s*([\\s\\S]{3,500})$`, 'i'));
+  if (add) return { action: 'add', repo: add[1].toLowerCase(), text: add[2].trim() };
+  const list = normalize(raw).match(new RegExp(`^(?:quais\\s+(?:sao\\s+)?(?:as\\s+)?|liste\\s+(?:as\\s+)?|mostre\\s+(?:as\\s+)?|ver\\s+(?:as\\s+)?)?regras\\s+(?:do|da|de|para|no|na)\\s+(?:projeto\\s+)?${REPO_NAME}\\s*\\??$`, 'i'));
+  if (list) return { action: 'list', repo: list[1].toLowerCase() };
+  const del = normalize(raw).match(new RegExp(`^(?:apague|remova|tire|delete|exclua|apaga|remove)\\s+a\\s+regra\\s+(\\d{1,2})\\s+(?:do|da|de|no|na)\\s+(?:projeto\\s+)?${REPO_NAME}[.!]?$`, 'i'));
+  if (del) return { action: 'delete', repo: del[2].toLowerCase(), index: Number(del[1]) };
+  return null;
+}
+
+export type ScheduleCommand =
+  | { action: 'start'; url: string }
+  | { action: 'stop'; repo: string }
+  | { action: 'list' };
+
+const WEEKLY = /\b(?:toda(?:s as)? semana(?:s)?|semanalmente|auditoria semanal|uma vez por semana|todo (?:domingo|sabado|segunda|terca|quarta|quinta|sexta)|toda (?:segunda|terca|quarta|quinta|sexta))\b/;
+
+/** "audite https://github.com/dono/repo toda semana", "pare a auditoria semanal do repo", "auditorias agendadas". */
+export function parseScheduleCommand(text: string): ScheduleCommand | null {
+  const normalized = normalize(text || '');
+  const urls = githubUrlsIn(text || '');
+  const stop = normalized.match(new RegExp(`\\b(?:pare|parar|desligue|desligar|cancele|cancelar|desative|desativar|tire)\\b.*\\b(?:auditoria semanal|auditoria automatica|toda semana|auditorias semanais)\\b.*\\b(?:do|da|de|no|na)\\s+(?:projeto\\s+)?${REPO_NAME}`, 'i'));
+  if (stop) return { action: 'stop', repo: stop[1].toLowerCase().replace(/[.!?]+$/, '') };
+  if (urls.length && WEEKLY.test(normalized) && AUDIT_WORD.test(normalized)) return { action: 'start', url: urls[0] };
+  if (/\b(?:auditorias? (?:agendadas?|semanais|automaticas)|quais auditorias (?:estao )?agendadas)\b/.test(normalized)) return { action: 'list' };
+  return null;
 }
