@@ -124,6 +124,7 @@ export async function runAgent({ generateContent, model, system, task, tools, fi
   const contents = [{ role: 'user', parts: [{ text: task }] }];
   let rejected = 0; let errors = 0;
   for (let step = 1; step <= maxSteps; step++) {
+    compactHistory(contents);
     const thinkingConfig = rejected ? undefined : patchThinkingConfig(model);
     let response;
     try {
@@ -164,6 +165,33 @@ export async function runAgent({ generateContent, model, system, task, tools, fi
     contents.push({ role: 'user', parts: responses });
   }
   return { finished: false, steps: maxSteps, error: 'limite de passos' };
+}
+
+/**
+ * O historico e reenviado a cada passo: resultados antigos de ferramentas (arquivos lidos,
+ * saidas de teste) viram um resumo curto, para o custo nao crescer sem limite.
+ * As 6 mensagens mais recentes ficam inteiras.
+ */
+export function compactHistory(contents, keepRecent = 6, maxOld = 1500) {
+  for (let i = 1; i < contents.length - keepRecent; i++) {
+    for (const part of contents[i]?.parts || []) {
+      const response = part?.functionResponse?.response;
+      if (response && typeof response.result === 'string' && response.result.length > maxOld) {
+        response.result = `${response.result.slice(0, maxOld)}\n...[resultado antigo resumido para economizar; rode/leia de novo se precisar]`;
+      }
+    }
+  }
+  return contents;
+}
+
+/** O teste falhou PELO defeito? (nome do teste com o id numa linha de falha, e nao erro de carregamento). */
+export function provesDefect(output, id, testPath) {
+  const base = String(testPath || '').split('/').pop().replace(/\.[^.]+$/, '');
+  // Tira o nome do arquivo (ex.: froc-prova-a07.test.tsx), senao o id "casaria" com o nome do arquivo.
+  const text = strip(output).split(testPath || '\u0000').join(' ').split(base || '\u0000').join(' ');
+  if (/No test suite found|Failed to load|Cannot find module|Cannot find package|SyntaxError|Transform failed|Unexpected token|is not defined|ERR_MODULE_NOT_FOUND|Error: Failed to resolve/i.test(text)) return false;
+  const failLine = /(?:^|\s)(?:not ok\b|✗|×|✕|FAIL\b|\d+\)\s)/i;
+  return text.split('\n').some(line => failLine.test(line) && new RegExp(`\\b${id}\\b`, 'i').test(line));
 }
 
 // ---------------------------------------------------------------------------
