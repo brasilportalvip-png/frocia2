@@ -63,8 +63,16 @@ export async function serveBuild(dir) {
 }
 
 /** Normaliza uma mensagem de erro para comparar antes/depois (sem portas, numeros de linha e hashes). */
+/**
+ * Tira do erro o que muda a cada execucao sem ser erro novo: endereco/porta do servidor local
+ * (cada conferencia sobe numa porta, inclusive em ws://), hash dos arquivos do build e linha:coluna.
+ */
 export function normalizeBrowserError(text) {
-  return String(text).replace(/https?:\/\/127\.0\.0\.1:\d+/g, '').replace(/:\d+:\d+/g, '').replace(/[a-f0-9]{8,}/gi, '#')
+  return String(text)
+    .replace(/\b(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):\d+/g, '')
+    .replace(/\b(?:127\.0\.0\.1|localhost):\d+/g, '')
+    .replace(/([\w.-]+)-[A-Za-z0-9_]{6,12}(\.(?:m?js|css)\b)/g, '$1-#$2')
+    .replace(/:\d+:\d+/g, '').replace(/[a-f0-9]{8,}/gi, '#')
     .replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
@@ -110,6 +118,7 @@ export async function browserCheck({ chromium, root, maxPages = 8, timeoutMs = 2
 /** Erros que aparecem depois e nao existiam antes, por pagina. */
 export function newBrowserErrors(before, after) {
   if (!before?.applicable || !after?.applicable) return [];
-  const known = new Set(before.pages.flatMap(p => p.errors.map(e => `${p.path}|${e}`)));
-  return after.pages.flatMap(p => p.errors.filter(e => !known.has(`${p.path}|${e}`)).map(e => ({ path: p.path, error: e })));
+  const key = (path, e) => `${path}|${normalizeBrowserError(e)}`;
+  const known = new Set(before.pages.flatMap(p => p.errors.map(e => key(p.path, e))));
+  return after.pages.flatMap(p => p.errors.filter(e => !known.has(key(p.path, e))).map(e => ({ path: p.path, error: e })));
 }
