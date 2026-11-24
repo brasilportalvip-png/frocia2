@@ -311,8 +311,11 @@ export function inferTestCommand(files, deps = {}) {
     const dir = p.includes('/') ? p.split('/')[0] : '';
     const kind = p.match(/\.(test|spec)\.([cm]?[jt]sx?)$/);
     return `${dir ? `${dir}/**/` : ''}*.${kind[1]}.${kind[2]}`;
-  }))].sort();
+  }))];
   const usesTs = tests.some(p => /\.[cm]?tsx?$/.test(p));
+  // Projeto React em TypeScript: o teste de tela (.test.tsx) tambem precisa rodar, mesmo que ainda nao exista nenhum.
+  if (usesTs && deps.react) for (const p of [...patterns]) if (/\*\.(?:test|spec)\.ts$/.test(p) && !patterns.includes(`${p}x`)) patterns.push(`${p}x`);
+  patterns.sort();
   const quoted = patterns.map(p => `"${p}"`).join(' ');
   if (usesTs && deps.tsx) return { script: `tsx --test ${quoted}`, command: 'npx', args: ['--no-install', 'tsx', '--test', ...patterns] };
   return { script: `node --test ${quoted}`, command: 'node', args: ['--test', ...patterns] };
@@ -986,6 +989,9 @@ export async function runExternalAudit(request, deps) {
         onStep: step => deps.onDiagnostic?.({ event: 'agent_step', ...step }) });
       const typecheckCheck = plan.checks.find(c => c.id === 'typecheck');
       /** Erros de tipo que citam este arquivo (o teste novo precisa compilar no projeto). */
+      const allDeps = (() => { try { const pkg = JSON.parse(pkgOriginal || '{}'); return { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }; } catch { return {}; } })();
+      const hasDomLib = ['jsdom', 'happy-dom', '@testing-library/react', '@testing-library/dom'].some(d => allDeps[d]);
+      const uiWithoutDom = file => /\.(?:tsx|jsx)$/.test(String(file || '')) && Boolean(allDeps.react) && !hasDomLib;
       const typeErrorsIn = async file => {
         if (!typecheckCheck) return '';
         const r = await runCheck(runner, root, typecheckCheck, 18 * 60_000).finally(() => cleanup());
@@ -1042,7 +1048,8 @@ export async function runExternalAudit(request, deps) {
         }
         const proof = await agent({ system: PROVE_SYSTEM, finish: PROVE_FINISH, tools: proveTools.tools, maxSteps: 30,
           task: JSON.stringify({ achado: f, investigacao: investigation.get(f.id), caminhoDoTeste: testPath, exemplosDeTeste: convention.examplesFor(f.file), regras: rules,
-            lembrete: typecheckCheck ? 'Depois de gravar, rode run_test e tambem run_typecheck: o teste precisa compilar.' : 'Depois de gravar, rode run_test.' }) });
+            lembrete: typecheckCheck ? 'Depois de gravar, rode run_test e tambem run_typecheck: o teste precisa compilar.' : 'Depois de gravar, rode run_test.',
+            ...(uiWithoutDom(f.file) ? { comoTestarTela: 'Este projeto NAO tem biblioteca de DOM para testes (jsdom/happy-dom/testing-library) e nao da para instalar. Para componente React, importe o componente e use renderToStaticMarkup de "react-dom/server" para gerar o HTML e verificar atributos/textos (ex.: role="dialog", aria-label). Passe as props minimas que ele pede. Se ele usar um contexto/hook que exige o app inteiro, renderize o Provider do projeto em volta ou conclua reproduzido = false.' } : {}) }) });
         let proved = false; let why = proof.finished ? String(proof.result?.motivo || '') : `a tentativa de prova não terminou (${proof.error})`;
         // Mesmo se o agente acabar os passos sem concluir, o teste que ele escreveu e conferido pelo executor.
         if (proveTools.written.has(testPath) && (proof.result?.reproduzido || !proof.finished)) {

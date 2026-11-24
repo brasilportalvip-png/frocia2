@@ -191,7 +191,7 @@ export function provesDefect(output, id, testPath) {
   // Tira o nome do arquivo (ex.: froc-prova-a07.test.tsx), senao o id "casaria" com o nome do arquivo.
   const text = strip(output).split(testPath || '\u0000').join(' ').split(base || '\u0000').join(' ');
   if (/No test suite found|Failed to load|Cannot find module|Cannot find package|SyntaxError|Transform failed|Unexpected token|is not defined|ERR_MODULE_NOT_FOUND|Error: Failed to resolve/i.test(text)) return false;
-  const failLine = /(?:^|\s)(?:not ok\b|✗|×|✕|FAIL\b|\d+\)\s)/i;
+  const failLine = /(?:^|\s)(?:not ok\b|✖|✗|×|✕|FAIL\b|\d+\)\s)/i;
   return text.split('\n').some(line => failLine.test(line) && new RegExp(`\\b${id}\\b`, 'i').test(line));
 }
 

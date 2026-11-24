@@ -390,6 +390,12 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     expect(result.undecided.map((f: any) => f.id).sort()).toEqual(['A02', 'A03']);
   });
 
+  it('prova reconhece a saída padrão do Node 24 (✖), não só TAP/vitest/jest', () => {
+    const spec = '✔ pricing ok (0.85ms)\n✖ A11: modal de termos legais tem semântica de diálogo (3.2ms)\n  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /role="dialog"/.\n';
+    expect(provesDefect(spec, 'A11', 'tests/froc-prova-a11.test.tsx')).toBe(true);
+    expect(failingFindingIds(spec, ['A11', 'A12'])).toEqual(['A11']);
+  });
+
   it('prova só conta quando a falha é do teste do achado, não erro de carregamento nem nome de arquivo', () => {
     expect(provesDefect('× A01: soma soma\nAssertionError: expected -1 to be 5', 'A01', 'tests/froc-prova-a01.test.ts')).toBe(true);
     expect(provesDefect('FAIL tests/froc-prova-a01.test.ts [ tests/froc-prova-a01.test.ts ]\nError: Failed to load url ../src/x', 'A01', 'tests/froc-prova-a01.test.ts')).toBe(false);
@@ -416,6 +422,8 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     expect(JSON.parse(addTestScript(pkg, test.script)!).scripts.test).toBe('tsx --test "tests/**/*.test.ts"');
     expect(addTestScript('{"scripts":{"test":"vitest"}}', 'x')).toBeNull();
     expect(inferTestCommand([{ path: 'src/a.ts' }], {})).toBeNull();
+    // React + TS: os testes de tela (.test.tsx) também rodam
+    expect(inferTestCommand([{ path: 'tests/a.test.ts' }], { tsx: '4', react: '19' })).toMatchObject({ script: 'tsx --test "tests/**/*.test.ts" "tests/**/*.test.tsx"', args: ['--no-install', 'tsx', '--test', 'tests/**/*.test.ts', 'tests/**/*.test.tsx'] });
     expect(inferTestCommand([{ path: 'tests/a.test.ts' }], { vitest: '^3' })?.script).toBe('vitest run');
     expect(inferTestCommand([{ path: 'test/a.test.mjs' }], {})).toMatchObject({ command: 'node', args: ['--test', 'test/**/*.test.mjs'] });
   });
