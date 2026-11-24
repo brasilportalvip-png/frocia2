@@ -176,6 +176,7 @@ export class ExternalAuditRunner {
       label: doc.label, prUrl: pr?.url || null, prNumber: pr?.number || null, changedFiles: result.changedFiles,
       verified: result.verified, checksAfter: result.checksAfter as any, findingsCount: result.findingsCount, prError: pr?.error,
       proven: Array.isArray(payload.proven) ? payload.proven.slice(0, 20) : [], undecided: Array.isArray(payload.undecided) ? payload.undecided.slice(0, 40) : [],
+      notes: Array.isArray(payload.notes) ? payload.notes.map(String).slice(0, 8) : [],
     }));
     this.log({ auditId: doc.id, status: 'completed', findings: result.findingsCount, changedFiles: result.changedFiles.length, pr: pr?.url || null });
     if (pr?.url) await this.watchChecks({ ...completed, pr }, deadline);

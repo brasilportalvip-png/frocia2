@@ -64,7 +64,7 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
       return [
         `🔬 **Resultado das provas:** ${proven.length} defeito(s) comprovado(s) por teste, ${unproven.length} não comprovado(s).`,
         ...proven.map(f => `- ✅ ${f.id} ${f.title} — o teste falhou como esperado: é defeito de verdade`),
-        ...unproven.map(f => `- ⏸️ ${f.id} ${f.title} — não consegui provar; **não vou mexer** (fica para sua decisão)`),
+        ...unproven.map(f => `- ⏸️ ${f.id} ${f.title} — ${(f as any).reason || 'não consegui provar'}; **não vou mexer** (fica para sua decisão)`),
       ].join('\n');
     }
     case 'review': {
@@ -105,16 +105,19 @@ export function formatAuditStarted(label: string, dispatchOk: boolean, dispatchM
 export function formatAuditFinished(input: {
   label: string; prUrl: string | null; prNumber: number | null; changedFiles: string[]; verified: boolean;
   checksAfter: AuditCheckSummary[]; findingsCount: number; prError?: string | null;
-  proven?: AuditFindingSummary[]; undecided?: Array<AuditFindingSummary & { reason: string }>;
+  proven?: AuditFindingSummary[]; undecided?: Array<AuditFindingSummary & { reason: string }>; notes?: string[];
 }): string {
-  const decide = (input.undecided || []).length
-    ? `\n\n**Precisa da sua decisão (não mexi):**\n${(input.undecided || []).slice(0, 15).map(f => `- ${f.id} ${f.title}${f.file ? ` — \`${f.file}\`` : ''}: ${f.reason}`).join('\n')}`
+  const order = { critica: 0, alta: 1, media: 2, baixa: 3 } as Record<string, number>;
+  const undecided = [...(input.undecided || [])].sort((a, b) => (order[a.severity] ?? 9) - (order[b.severity] ?? 9) || a.id.localeCompare(b.id));
+  const decide = undecided.length
+    ? `\n\n**Precisa da sua decisão (não mexi) — ${undecided.length} achado(s), dos mais graves para os menos:**\n${undecided.slice(0, 30).map(f => `- ${SEVERITY[f.severity] || ''} ${f.id} ${f.title}${f.file ? ` — \`${f.file}\`` : ''}: ${f.reason}`).join('\n')}`
     : '';
+  const notesText = (input.notes || []).length ? `\n\n**Observações do executor:**\n${(input.notes || []).slice(0, 8).map(n => `- ${n}`).join('\n')}` : '';
   const provenText = (input.proven || []).length
     ? `\n\n**Corrigido e provado:**\n${(input.proven || []).map(f => `- ${f.id} ${f.title}${f.file ? ` — \`${f.file}\`` : ''}`).join('\n')}`
     : '';
   if (!input.changedFiles.length) {
-    return `✅ **Auditoria de ${input.label} concluída.** Nenhuma correção passou pela prova, pelos testes e pelo revisor, então não abri Pull Request (não mexi em nada).${decide}`;
+    return `✅ **Auditoria de ${input.label} concluída.** Nenhuma correção passou pela prova, pelos testes e pelo revisor, então não abri Pull Request (não mexi em nada).${decide}${notesText}`;
   }
   const tested = input.verified
     ? `Cada correção tem teste-prova (falhava antes, passa depois) e foi aprovada pelo revisor independente. Testado no executor isolado depois das correções:\n${input.checksAfter.map(checkLine).join('\n')}`
@@ -131,6 +134,7 @@ export function formatAuditFinished(input: {
     '',
     tested,
     decide.trim(),
+    notesText.trim(),
     '',
     'Agora vou esperar o CI e o preview do PR ficarem prontos antes de te dizer para dar Merge.',
   ].join('\n');

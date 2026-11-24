@@ -224,7 +224,7 @@ describe('auditoria externa: IA de achados resiliente', () => {
 describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir, revisar)', () => {
   // Projeto real em ZIP; git roda de verdade. "npm" é simulado: o teste-prova da soma falha enquanto a soma subtrai.
   const project = () => createZip([
-    { path: 'demo/package.json', content: JSON.stringify({ name: 'demo', scripts: { test: 'vitest run', build: 'vite build' } }) },
+    { path: 'demo/package.json', content: JSON.stringify({ name: 'demo', scripts: { typecheck: 'tsc --noEmit', test: 'vitest run', build: 'vite build' } }) },
     { path: 'demo/package-lock.json', content: '{"lockfileVersion":3}' },
     { path: 'demo/src/soma.js', content: 'export const soma = (a, b) => a - b;\n' },
     { path: 'demo/src/recibo.js', content: '// window.open de propósito: o recibo precisa da janela\nexport const abre = () => 1;\n' },
@@ -236,7 +236,8 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
     { severity: 'alta', category: 'seguranca', file: 'src/recibo.js', line: 2, title: 'Recibo inseguro', evidence: 'window.open', recommendation: 'trocar' },
   ];
   function deps(options: { fix?: Array<{ path: string; content: string }>; review?: 'aprovar' | 'rejeitar'; proofs?: Array<{ findingId: string; path: string; content: string }>;
-    browserAfterError?: string; externalReviewer?: boolean } = {}) {
+    browserAfterError?: string; externalReviewer?: boolean; noisyStderr?: boolean; firstProofBreaksTypecheck?: boolean } = {}) {
+    let proofCalls = 0;
     const calls: any[] = []; const events: any[] = []; const prompts: any[] = [];
     const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
       calls.push({ command, args, extraEnv, isolated });
@@ -244,10 +245,12 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
       const read = (p: string) => { try { return readFileSync(path.join(cwd, p), 'utf8'); } catch { return ''; } };
       let ok = true; let out = '';
       if (args[1] === 'test' && read('tests/froc-prova-a01.test.js') && !read('src/soma.js').includes('a + b')) { ok = false; out = 'not ok 1 - A01: soma soma\n  AssertionError: 5 !== -1'; }
+      if (args[1] === 'typecheck' && read('tests/froc-prova-a01.test.js').includes('tipo-errado')) return { exitCode: 2, stdout: Buffer.from("tests/froc-prova-a01.test.js(1,1): error TS2304: Cannot find name 'tipo-errado'."), stderr: Buffer.from(''), startedAt: '', completedAt: '', durationMs: 1 };
       // Teste que trava o comportamento atual: quebra se a correção mexer além do defeito (ex.: Math.abs).
       if (args[1] === 'test' && read('tests/froc-prova-trava-a01.test.js') && read('src/soma.js').includes('Math.abs')) { ok = false; out += '\nnot ok 2 - TRAVA-A01: negativos continuam negativos'; }
       if (args[1] === 'build') ok = read('src/build.txt').startsWith('ok');
-      return { exitCode: ok ? 0 : 1, stdout: Buffer.from(''), stderr: Buffer.from(out), startedAt: '', completedAt: '', durationMs: 1 };
+      // Como o vitest real: resumo das falhas no stdout e muito aviso no stderr.
+      return { exitCode: ok ? 0 : 1, stdout: Buffer.from(out), stderr: Buffer.from(options.noisyStderr ? '⚠️ Firebase não configurado\n'.repeat(2000) : ''), startedAt: '', completedAt: '', durationMs: 1 };
     };
     const answer = (obj: any) => ({ candidates: [{ finishReason: 'STOP' }], text: JSON.stringify(obj) });
     const generateContent = async (request: any) => {
@@ -255,6 +258,8 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
       const sys = String(request.config.systemInstruction);
       if (sys.includes('comite de auditoria')) return answer({ summary: 'Dois achados.', findings });
       if (sys.includes('CARACTERIZACAO')) return answer({ summary: 'trava', files: [{ findingId: 'A01', path: 'tests/froc-prova-trava-a01.test.js', content: "test('TRAVA-A01: negativos', () => expect(soma(-1, -1)).toBe(-2));" }] });
+      if (sys.includes('engenheiro de testes') && options.firstProofBreaksTypecheck && proofCalls++ === 0) return answer({ summary: 'provas', files: [
+        { findingId: 'A01', path: 'tests/froc-prova-a01.test.js', content: "tipo-errado; test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" }] });
       if (sys.includes('engenheiro de testes')) return answer({ summary: 'provas', files: options.proofs ?? [
         { findingId: 'A01', path: 'tests/froc-prova-a01.test.js', content: "test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" },
         { findingId: 'A02', path: 'tests/froc-prova-a02.test.js', content: "test('A02: recibo', () => expect(abre()).toBe(1));" }] });
@@ -278,7 +283,7 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
     const { calls, events, prompts, deps: d } = deps();
     const result = await runExternalAudit(request(), d);
     expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
-    expect(result.undecided.map((f: any) => [f.id, f.reason])).toEqual([['A02', 'o teste não mostrou o defeito: pode não ser defeito']]);
+    expect(result.undecided.map((f: any) => [f.id, f.reason])).toEqual([['A02', 'o teste passou: o defeito não apareceu (pode não ser defeito)']]);
     expect(result.files.map((f: any) => f.path).sort()).toEqual(['src/soma.js', 'tests/froc-prova-a01.test.js', 'tests/froc-prova-trava-a01.test.js']);
     expect(result.lockTests).toEqual(['tests/froc-prova-trava-a01.test.js']);
     expect(result.files.some((f: any) => f.path === 'src/recibo.js')).toBe(false);
@@ -293,6 +298,22 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
     expect(prompts.every(p => JSON.parse(p.contents[0].text).rules?.dono?.length > 0)).toBe(true);
     expect(calls.every(c => c.isolated === true)).toBe(true);
     expect(calls.filter(c => c.command === 'npm').every(c => Object.keys(c.extraEnv).length === 0)).toBe(true);
+  });
+
+  it('acha o teste que falhou mesmo com muito aviso no stderr (como o vitest do frocia2)', async () => {
+    const { deps: d } = deps({ noisyStderr: true });
+    const result = await runExternalAudit(request(), d);
+    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
+  });
+
+  it('teste-prova que não compila volta para a IA consertar o teste, e aí prova o defeito', async () => {
+    const { events, prompts, deps: d } = deps({ firstProofBreaksTypecheck: true });
+    const result = await runExternalAudit(request(), d);
+    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
+    const proofPrompts = prompts.filter(p => String(p.config.systemInstruction).startsWith('Voce e o engenheiro de testes') && !String(p.config.systemInstruction).includes('CARACTERIZACAO'));
+    expect(proofPrompts).toHaveLength(2);
+    expect(JSON.parse(proofPrompts[1].contents[0].text).feedback.erros).toContain("tests/froc-prova-a01.test.js(1,1): error TS2304");
+    expect(events.find(e => e.type === 'proof').unproven.find((f: any) => f.id === 'A02').reason).toMatch(/o teste passou/);
   });
 
   it('revisor rejeita: desfaz a correção e não entrega nada', async () => {
