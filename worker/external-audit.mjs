@@ -324,7 +324,9 @@ export function planChecks(files, packageJsonText) {
 }
 
 function tail(result, limit = AUDIT_LIMITS.outputTail) {
-  const text = stripAnsi(`${result.stdout?.toString?.() || ''}\n${result.stderr?.toString?.() || ''}`).trim();
+  // stderr primeiro e stdout por ultimo: o resumo de falhas dos executores de teste sai no fim do stdout,
+  // e avisos em stderr (ex.: SDK nao configurado) nao podem empurrar o resumo para fora do recorte.
+  const text = stripAnsi(`${result.stderr?.toString?.() || ''}\n${result.stdout?.toString?.() || ''}`).trim();
   return text.length > limit ? text.slice(-limit) : text;
 }
 
@@ -333,6 +335,8 @@ async function runCheck(runner, cwd, check, timeout) {
   return {
     id: check.id, command: check.display, exitCode: result.exitCode, passed: result.exitCode === 0,
     durationMs: result.durationMs ?? null, output: tail(result),
+    // Saida longa so para achar nomes de testes que falharam (nunca vai para a IA nem para a conversa).
+    scan: stripAnsi(`${result.stdout?.toString?.() || ''}\n${result.stderr?.toString?.() || ''}`).slice(-400_000),
   };
 }
 
@@ -354,6 +358,11 @@ async function runChecksInOrder(runner, cwd, plan, withInstall) {
   }
   for (const check of plan.checks) results.push(await runCheck(runner, cwd, check, 18 * 60_000));
   return results;
+}
+
+const SEVERITY_ORDER = { critica: 0, alta: 1, media: 2, baixa: 3 };
+export function sortBySeverity(list) {
+  return [...list].sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9) || String(a.id).localeCompare(String(b.id)));
 }
 
 export function mergeResults(previous, next) {
@@ -787,7 +796,12 @@ export async function runExternalAudit(request, deps) {
 
     // 4b. Achados: so corrige o que um teste conseguiu PROVAR (teste falha antes, passa depois).
     const actionable = analysis.findings.filter(f => editable(f.file) && (f.severity !== 'baixa' || f.category === 'seguranca')).slice(0, 8);
-    for (const f of analysis.findings) if (!actionable.includes(f)) undecided.push({ ...pick(f), reason: f.file ? 'gravidade baixa' : 'sem arquivo identificado' });
+    for (const f of analysis.findings) {
+      if (actionable.includes(f)) continue;
+      const reason = !f.file ? 'sem arquivo identificado' : !editable(f.file) ? 'arquivo que a auditoria não altera (configuração/CI)'
+        : f.severity === 'baixa' ? 'gravidade baixa' : 'fica para a próxima auditoria (limite de 8 defeitos por vez)';
+      undecided.push({ ...pick(f), reason });
+    }
     const testCheck = plan.checks.find(c => c.id === 'test');
     const testsGreen = current.find(r => r.id === 'test')?.passed;
     const pkgOriginal = await readProjectText(root, 'package.json');
@@ -805,40 +819,55 @@ export async function runExternalAudit(request, deps) {
     } else if (actionable.length) {
       emit({ type: 'proof_start', findings: actionable.map(pick) });
       const testPaths = Object.fromEntries(actionable.map(f => [f.id, convention.pathFor(f.id)]));
-      let answer = null;
-      try {
-        answer = await ask({ label: 'proof', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: PROOF_INSTRUCTION, input: {
-          rules, findings: actionable, testPaths, testScript: { folder: convention.dir, extension: convention.ext, listedInScript: convention.explicitList }, exampleTests: await sourcesOf(convention.examples),
-          sourceFiles: await sourcesOf([...new Set(actionable.map(f => f.file))]) } });
-      } catch (error) {
-        notes.push(`Não consegui gerar os testes-prova (${String(error.message).slice(0, 160)}).`);
-      }
-      for (const f of answer?.files || []) {
-        const id = String(f?.findingId || '').toUpperCase();
-        if (testPaths[id] && safeProjectPath(f.path) === testPaths[id] && typeof f.content === 'string' && !known.has(testPaths[id])) {
-          await writeTracked(testPaths[id], f.content);
-          proofFiles.set(id, testPaths[id]);
+      const proofReason = new Map(actionable.map(f => [f.id, 'a IA não conseguiu escrever um teste para ele']));
+      let provedIds = []; let feedback = null;
+      for (let attempt = 1; attempt <= 2 && !provedIds.length; attempt++) {
+        let answer = null;
+        try {
+          answer = await ask({ label: 'proof', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: PROOF_INSTRUCTION, input: {
+            rules, findings: actionable, testPaths, testScript: { folder: convention.dir, extension: convention.ext, listedInScript: convention.explicitList }, exampleTests: await sourcesOf(convention.examples),
+            sourceFiles: await sourcesOf([...new Set(actionable.map(f => f.file))]), feedback } });
+        } catch (error) {
+          notes.push(`Não consegui gerar os testes-prova (${String(error.message).slice(0, 160)}).`);
+          break;
         }
-      }
-      await syncScript();
-      let provedIds = [];
-      if (proofFiles.size) {
+        for (const f of answer?.files || []) {
+          const id = String(f?.findingId || '').toUpperCase();
+          if (testPaths[id] && safeProjectPath(f.path) === testPaths[id] && typeof f.content === 'string' && !known.has(testPaths[id])) {
+            await writeTracked(testPaths[id], f.content);
+            proofFiles.set(id, testPaths[id]);
+            proofReason.set(id, 'o teste passou: o defeito não apareceu (pode não ser defeito)');
+          }
+        }
+        await syncScript();
+        if (!proofFiles.size) break;
         const withProofs = await recheck(false);
         const testRun = withProofs.find(r => r.id === 'test');
         const brokeOthers = withProofs.filter(r => r.id !== 'test' && !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
-        if (testRun && !testRun.passed && !brokeOthers.length) {
-          provedIds = failingFindingIds(testRun.output, [...proofFiles.keys()]);
+        if (brokeOthers.length) {
+          // Teste-prova que nem compila (typecheck/lint) nao prova nada: devolve o erro para a IA consertar o teste.
+          const files = [...proofFiles.values()];
+          const lines = brokeOthers.flatMap(r => r.output.split('\n').filter(l => files.some(p => l.includes(p)))).slice(0, 60);
+          feedback = { motivo: `os testes-prova quebraram ${brokeOthers.map(r => r.id).join(', ')}; corrija os TESTES (nao o codigo do projeto)`, erros: lines.join('\n').slice(0, 6000) || brokeOthers.map(r => r.output.slice(-3000)).join('\n') };
+          for (const id of proofFiles.keys()) proofReason.set(id, `o teste-prova não passou no ${brokeOthers.map(r => r.id).join('/')} do projeto`);
+          for (const p of [...proofFiles.values()]) await restore(p);
+          proofFiles.clear();
+          await syncScript();
+          continue;
+        }
+        if (testRun && !testRun.passed) {
+          provedIds = failingFindingIds(testRun.scan || testRun.output, [...proofFiles.keys()]);
           if (!provedIds.length && proofFiles.size === 1) provedIds = [...proofFiles.keys()];
         }
-        if (brokeOthers.length) notes.push(`Os testes-prova quebraram ${brokeOthers.map(r => r.id).join(', ')} e foram descartados.`);
+        break;
       }
       for (const [id, p] of [...proofFiles]) if (!provedIds.includes(id)) { await restore(p); proofFiles.delete(id); }
       await syncScript();
       for (const f of actionable) {
         if (provedIds.includes(f.id)) proven.push(f);
-        else undecided.push({ ...pick(f), reason: answer?.files?.some(x => String(x?.findingId).toUpperCase() === f.id) ? 'o teste não mostrou o defeito: pode não ser defeito' : 'não dá para provar com teste automático' });
+        else undecided.push({ ...pick(f), reason: proofReason.get(f.id) });
       }
-      emit({ type: 'proof', proven: proven.map(pick), unproven: actionable.filter(f => !provedIds.includes(f.id)).map(pick), tests: [...proofFiles.values()] });
+      emit({ type: 'proof', proven: proven.map(pick), unproven: actionable.filter(f => !provedIds.includes(f.id)).map(f => ({ ...pick(f), reason: proofReason.get(f.id) })), tests: [...proofFiles.values()] });
 
       // Trava o comportamento atual dos arquivos que vao mudar: esses testes passam agora e
       // precisam continuar passando depois da correcao (so o defeito provado pode mudar).
@@ -865,7 +894,7 @@ export async function runExternalAudit(request, deps) {
           const run = await recheck(false);
           const brokeOthers = run.filter(r => r.id !== 'test' && !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
           const lockIds = [...lockFiles.keys()].map(id => `TRAVA-${id}`);
-          const failing = brokeOthers.length ? lockIds : failingFindingIds(run.find(r => r.id === 'test')?.output || '', lockIds);
+          const failing = brokeOthers.length ? lockIds : failingFindingIds(run.find(r => r.id === 'test')?.scan || run.find(r => r.id === 'test')?.output || '', lockIds);
           for (const id of [...lockFiles.keys()]) {
             if (failing.includes(`TRAVA-${id}`)) { await restore(lockFiles.get(id)); lockFiles.delete(id); dropped++; }
           }
@@ -982,7 +1011,7 @@ export async function runExternalAudit(request, deps) {
       status: 'completed', sourceLabel, summary: analysis.summary, findings: analysis.findings, bySeverity,
       checksBefore: before.map(r => checkSummary(r)), checksAfter: after.map(r => checkSummary(r)),
       rounds, changedFiles, files: resultFiles, baseSha, defaultBranch, verified: isVerified,
-      proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()],
+      proven: proven.map(pick), undecided: sortBySeverity(undecided), proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()],
       browser: { applicable: browserBefore.applicable, reason: browserBefore.reason || null, pages: browserBefore.pages.length },
       commitMessage: `fix: correcoes provadas da auditoria Froc IA (${proven.length} defeitos com teste, ${changedFiles.length} arquivos)`,
       report: buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified: isVerified, notes, proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()], browser: browserBefore }),
