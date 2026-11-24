@@ -324,6 +324,10 @@ describe('auditoria externa: tudo pela conversa', () => {
     expect(reply).toMatch(/No GitHub Actions agora/);
     expect(reply).toMatch(/22:20 · acionada pelo site · ❌ falhou no passo "Iniciar executor"/);
     expect(reply).toMatch(/Esse é o problema a corrigir/);
+    expect(reply).not.toMatch(/Acionei o executor de novo/); // acabou de ser acionado: não repete antes de 10 min
+    const [doc] = (await service.forConversation('admin1', 'conv1'));
+    await service.ref(doc.id).update({ dispatch: { success: true, message: 'ok', at: 0 } });
+    expect(await externalAuditReply(service, { ...admin, prompt: 'travou?' }, failed)).toMatch(/Acionei o executor de novo agora/);
     expect(await externalAuditReply(service, { ...admin, prompt: 'e aí?' }, async () => null)).toMatch(/Não consegui consultar o GitHub Actions/);
     // Sem auditoria andando, conversa comum segue para o chat normal.
     const other = makeService();
@@ -509,7 +513,7 @@ describe('auditoria externa: integração no site', () => {
 
   it('workflow roda o projeto no executor trancado e nunca entrega segredos ao projeto', () => {
     const workflow = read('.github/workflows/external-audit.yml');
-    for (const piece of ['--read-only', '--cap-drop ALL', 'no-new-privileges', 'worker-egress-firewall.sh up frocia-audit-worker', 'verify-worker-egress.sh frocia-audit-worker', 'egress-policy: block'])
+    for (const piece of ['--read-only', '--cap-drop ALL', 'no-new-privileges', 'worker-egress-firewall.sh up frocia-audit-worker', 'verify-worker-egress.sh frocia-audit-worker', 'timeout-minutes: 75'])
       expect(workflow).toContain(piece);
     // A credencial do GitHub fica no passo do runner, nunca no container do executor.
     const workerStep = workflow.slice(workflow.indexOf('- name: Iniciar executor'), workflow.indexOf('- name: Conferir binarios'));

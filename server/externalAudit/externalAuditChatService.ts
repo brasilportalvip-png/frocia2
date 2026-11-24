@@ -66,7 +66,7 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   // "ok" / "e aí?" enquanto a auditoria anda: responde o andamento real (o chat comum não sabe dele).
   if (followUp || waitingTalk) {
     const active = (await audits()).find(a => a.status === 'queued' || a.status === 'running');
-    if (active) return auditProgressReport(active, service.now(), actions);
+    if (active) return auditProgressReport(active, service.now(), actions, () => service.redispatch(active));
     if (followUp) return null;
   }
 
@@ -74,7 +74,7 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   if (isAuditStatusQuestion(prompt)) {
     const latest = (await audits())[0];
     if (!latest) return null;
-    if (latest.status === 'queued' || latest.status === 'running') return auditProgressReport(latest, service.now(), actions);
+    if (latest.status === 'queued' || latest.status === 'running') return auditProgressReport(latest, service.now(), actions, () => service.redispatch(latest));
     if (latest.status === 'failed') return `A auditoria de **${latest.label}** parou: ${latest.error || 'erro no executor'}. Mande o pedido de novo para eu refazer.`;
     return latest.pr?.url
       ? `A auditoria de **${latest.label}** terminou. Pull Request: ${latest.pr.url}${latest.merge?.status === 'merged' ? ' (já mesclado ✅)' : ' — falta o seu Merge.'}`
@@ -134,7 +134,8 @@ function describeRun(run: ActionsRun): string {
 }
 
 /** Andamento real + o que o GitHub Actions está fazendo de fato (quando ainda não começou). */
-export async function auditProgressReport(audit: ExternalAuditDoc, now: number, actions: ActionsLookup): Promise<string> {
+export async function auditProgressReport(audit: ExternalAuditDoc, now: number, actions: ActionsLookup,
+  redispatch: () => Promise<{ success: boolean; message: string } | null> = async () => null): Promise<string> {
   const base = auditProgressText(audit, now);
   if (audit.status !== 'queued') return base;
   let runs: ActionsRun[] | null = null;
@@ -148,7 +149,13 @@ export async function auditProgressReport(audit: ExternalAuditDoc, now: number, 
     : latest.conclusion === 'success'
       ? 'A última execução terminou sem pegar este pedido; a próxima automática deve pegar.'
       : `A última execução falhou${latest.failedStep ? ` no passo "${latest.failedStep}"` : ''} antes de começar a auditoria. Esse é o problema a corrigir: abra o link e mande o texto do passo vermelho para o Claude.`;
-  return `${base}\n\n**No GitHub Actions agora:**\n${lines.join('\n')}\n\n${verdict}`;
+  // Nada rodando nem esperando e o pedido continua parado: aciona de novo na hora.
+  let retry = '';
+  if (runs.every(run => run.status === 'completed')) {
+    const again = await redispatch().catch(() => null);
+    if (again) retry = again.success ? '\n\n🔁 Acionei o executor de novo agora; ele deve começar em alguns minutos.' : `\n\nTentei acionar de novo, mas o GitHub recusou: ${again.message}`;
+  }
+  return `${base}\n\n**No GitHub Actions agora:**\n${lines.join('\n')}\n\n${verdict}${retry}`;
 }
 
 let shared: ExternalAuditService | null = null;

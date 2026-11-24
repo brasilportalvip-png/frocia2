@@ -16,22 +16,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2
-        with:
-          egress-policy: block
-          allowed-endpoints: >
-            api.github.com:443 github.com:443 codeload.github.com:443 *.githubusercontent.com:443 *.githubapp.com:443
-            registry.npmjs.org:443 nodejs.org:443
-            auth.docker.io:443 registry-1.docker.io:443 production.cloudflare.docker.com:443 production.cloudfront.docker.com:443 *.docker.io:443
-            docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com:443
-            deb.debian.org:80 security.debian.org:80
-            cdn.playwright.dev:443 playwright.download.prss.microsoft.com:443 playwright.azureedge.net:443
-            generativelanguage.googleapis.com:443 storage.googleapis.com:443 *.googleapis.com:443 *.firebaseio.com:443
+      # Sem harden-runner aqui: em 23/11 o servico externo dele (agent.api.stepsecurity.io) nao
+      # respondeu, a execucao travou 30+ min e a auditoria nunca comecou. O codigo nao confiavel
+      # (projeto auditado) roda so no container do executor, que tem firewall + proxy proprios.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '24.22.1'
           cache: npm
       - run: npm ci
+        timeout-minutes: 10
       - name: Consultar fila
         id: queue
         env:
@@ -41,6 +34,7 @@ jobs:
         run: node --import tsx scripts/external-audit-runner.ts --check
       - name: Construir executor isolado
         if: steps.queue.outputs.has_jobs == 'true'
+        timeout-minutes: 20
         run: docker build -t frocia-audit-worker ./worker
       - name: Isolar rede do executor (firewall + proxy com allowlist)
         if: steps.queue.outputs.has_jobs == 'true'
@@ -76,6 +70,7 @@ jobs:
           bash scripts/verify-worker-egress.sh frocia-audit-worker
       - name: Executar auditorias e abrir os Pull Requests
         if: steps.queue.outputs.has_jobs == 'true'
+        timeout-minutes: 75
         env:
           NODE_ENV: test
           FIREBASE_SERVICE_ACCOUNT_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KEY }}
