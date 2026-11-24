@@ -4,6 +4,8 @@ import {
   GithubAccessError,
   githubApi,
   openAuditPullRequest,
+  pullRequestChecks,
+  type PullRequestChecks,
   type GithubApi,
 } from './githubPullRequest.js';
 
@@ -22,6 +24,14 @@ export const EXTERNAL_AUDIT_WORKFLOW = 'external-audit.yml';
 export const MAX_ZIP_UPLOAD_BYTES = 3_300_000;
 export const ZIP_UPLOAD_TTL_MS = 60 * 60_000;
 export const MAX_ATTEMPTS = 3;
+export const EXTERNAL_AUDIT_RULES = 'external_audit_rules';
+export const EXTERNAL_AUDIT_SCHEDULES = 'external_audit_schedules';
+export const MAX_OWNER_RULES = 30;
+
+export interface AuditSchedule {
+  id: string; uid: string; tenantId: string; conversationId: string; owner: string; repo: string; url: string;
+  everyDays: number; lastQueuedAt: number; active: boolean; createdAt: number;
+}
 
 export type ExternalAuditStatus = 'queued' | 'running' | 'completed' | 'failed';
 
@@ -55,7 +65,7 @@ export interface ExternalAuditDoc {
     branch: string;
     resultPath: string;
   };
-  pr: null | { number: number | null; url: string | null; error: string | null; installUrl: string | null; at: number };
+  pr: null | { number: number | null; url: string | null; error: string | null; installUrl: string | null; at: number; headSha?: string | null };
   merge: null | { status: string; number: number | null; url: string | null; mergedAt: string | null; checkedAt: number };
   error: string | null;
 }
@@ -228,6 +238,85 @@ export class ExternalAuditService {
     return outcome;
   }
 
+  // ---------------------------------------------------------------- regras do dono por projeto
+  private ruleRef(uid: string, repo: string) {
+    return this.deps.db.collection(EXTERNAL_AUDIT_RULES).doc(`${uid.replace(/[^A-Za-z0-9_-]/g, '_')}__${repo.toLowerCase().replace(/[^a-z0-9._-]/g, '_')}`);
+  }
+
+  /** Projetos que este administrador já auditou (para reconhecer "regra do <projeto>"). */
+  async knownRepos(uid: string): Promise<Set<string>> {
+    const snap = await this.deps.db.collection(EXTERNAL_AUDITS).where('uid', '==', uid).limit(300).get();
+    const repos = new Set<string>();
+    for (const d of snap.docs) {
+      const doc = d.data() as ExternalAuditDoc;
+      if (doc.source.type === 'github') repos.add(doc.source.repo.toLowerCase());
+      if (doc.target) repos.add(doc.target.repo.toLowerCase());
+    }
+    return repos;
+  }
+
+  async rulesFor(uid: string, repo: string): Promise<string[]> {
+    const snap = await this.ruleRef(uid, repo).get();
+    return snap.exists ? ((snap.data().rules || []) as Array<{ text: string }>).map(r => r.text) : [];
+  }
+
+  async addRule(uid: string, repo: string, text: string): Promise<string[]> {
+    const rules = await this.rulesFor(uid, repo);
+    const clean = text.replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (rules.length >= MAX_OWNER_RULES) throw new ExternalAuditError('too_many_rules', `O ${repo} já tem ${MAX_OWNER_RULES} regras. Apague alguma antes.`);
+    const next = rules.includes(clean) ? rules : [...rules, clean];
+    await this.ruleRef(uid, repo).set({ uid, repo: repo.toLowerCase(), rules: next.map(r => ({ text: r })), updatedAt: this.now() });
+    return next;
+  }
+
+  async deleteRule(uid: string, repo: string, index: number): Promise<{ removed: string | null; rules: string[] }> {
+    const rules = await this.rulesFor(uid, repo);
+    if (index < 1 || index > rules.length) return { removed: null, rules };
+    const removed = rules[index - 1];
+    const next = rules.filter((_, i) => i !== index - 1);
+    await this.ruleRef(uid, repo).set({ uid, repo: repo.toLowerCase(), rules: next.map(r => ({ text: r })), updatedAt: this.now() });
+    return { removed, rules: next };
+  }
+
+  // ---------------------------------------------------------------- auditoria semanal
+  private scheduleId(uid: string, owner: string, repo: string) {
+    return `${uid}__${owner}__${repo}`.toLowerCase().replace(/[^a-z0-9_.-]/g, '_').slice(0, 300);
+  }
+
+  async schedule(input: { uid: string; tenantId: string; conversationId: string; owner: string; repo: string; url: string }): Promise<AuditSchedule> {
+    const id = this.scheduleId(input.uid, input.owner, input.repo);
+    const schedule: AuditSchedule = { id, ...input, everyDays: 7, lastQueuedAt: this.now(), active: true, createdAt: this.now() };
+    await this.deps.db.collection(EXTERNAL_AUDIT_SCHEDULES).doc(id).set(schedule);
+    return schedule;
+  }
+
+  async schedules(uid: string): Promise<AuditSchedule[]> {
+    const snap = await this.deps.db.collection(EXTERNAL_AUDIT_SCHEDULES).where('uid', '==', uid).limit(100).get();
+    return snap.docs.map(d => d.data() as AuditSchedule).filter(s => s.active);
+  }
+
+  async unschedule(uid: string, repo: string): Promise<AuditSchedule[]> {
+    const stopped = (await this.schedules(uid)).filter(s => s.repo.toLowerCase() === repo.toLowerCase());
+    for (const s of stopped) await this.deps.db.collection(EXTERNAL_AUDIT_SCHEDULES).doc(s.id).update({ active: false, updatedAt: this.now() });
+    return stopped;
+  }
+
+  /** Coloca na fila as auditorias semanais vencidas (chamado pelo executor no GitHub Actions). */
+  async enqueueDueSchedules(): Promise<number> {
+    const snap = await this.deps.db.collection(EXTERNAL_AUDIT_SCHEDULES).where('active', '==', true).limit(200).get();
+    let queued = 0;
+    for (const d of snap.docs) {
+      const s = d.data() as AuditSchedule;
+      if (this.now() - s.lastQueuedAt < s.everyDays * 24 * 3600_000) continue;
+      await this.deps.db.collection(EXTERNAL_AUDIT_SCHEDULES).doc(s.id).update({ lastQueuedAt: this.now() });
+      const doc = await this.create({ uid: s.uid, tenantId: s.tenantId, conversationId: s.conversationId,
+        source: { type: 'github', owner: s.owner, repo: s.repo, ref: null, url: s.url }, target: null });
+      await this.postMessage(doc, `🗓️ **Auditoria semanal de ${s.owner}/${s.repo} começando.** Vou escrevendo o andamento aqui. (Para parar: "pare a auditoria semanal do ${s.repo}".)`);
+      queued++;
+    }
+    return queued;
+  }
+
   /** Auditorias desta conversa, mais recente primeiro. */
   async forConversation(uid: string, conversationId: string): Promise<ExternalAuditDoc[]> {
     const snap = await this.deps.db.collection(EXTERNAL_AUDITS).where('conversationId', '==', conversationId).limit(50).get();
@@ -296,7 +385,7 @@ export class ExternalAuditService {
           title: `Auditoria Froc IA: ${doc.result.changedFiles.length} correção(ões) em ${doc.label}`.slice(0, 200),
           body: `${stored.report}\n\n---\nAberto pelo Froc IA a pedido do administrador. Revise e clique em Merge; depois diga "merge ok" na conversa.`,
         });
-        pr = { number: opened.number, url: opened.url, error: null, installUrl: null, at: this.now() };
+        pr = { number: opened.number, url: opened.url, error: null, installUrl: null, at: this.now(), headSha: opened.headSha };
       } catch (error) {
         pr = { number: null, url: null, error: error instanceof Error ? error.message.slice(0, 500) : 'falha ao abrir o PR',
           installUrl: error instanceof GithubAccessError ? error.installUrl : null, at: this.now() };
@@ -304,6 +393,17 @@ export class ExternalAuditService {
     }
     await this.ref(doc.id).update({ pr, updatedAt: this.now() });
     return pr;
+  }
+
+  /** CI e preview do commit do PR desta auditoria (leitura pública quando não há credencial). */
+  async pullRequestChecks(doc: ExternalAuditDoc): Promise<PullRequestChecks | null> {
+    const target = doc.source.type === 'github' ? { owner: doc.source.owner, repo: doc.source.repo } : doc.target;
+    if (!target || !doc.pr?.headSha) return null;
+    const api = await this.deps.writeApi(target.owner, target.repo).catch(error => {
+      if (error instanceof GithubAccessError) return githubApi('');
+      throw error;
+    });
+    return pullRequestChecks(api, target.owner, target.repo, doc.pr.headSha);
   }
 
   /** "merge ok": confere no GitHub o PR da branch desta auditoria. */

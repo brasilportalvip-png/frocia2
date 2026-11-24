@@ -46,6 +46,10 @@ jobs:
           # usuario 10001, com ambiente minimo e sem nenhum segredo (worker/sandbox-process.mjs).
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ENGINEERING_MODEL: ${{ vars.ENGINEERING_MODEL || vars.GEMINI_CODE_MODEL || '' }}
+          # Revisor de outra empresa (opcional): com a secret ANTHROPIC_API_KEY, o Claude revisa cada correcao.
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_REVIEW_MODEL: ${{ vars.ANTHROPIC_REVIEW_MODEL || '' }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || '' }}
           SELF_EVOLUTION_WORKER_TOKEN: ${{ secrets.SELF_EVOLUTION_WORKER_TOKEN }}
           SELF_EVOLUTION_WORKER_SIGNING_SECRET: ${{ secrets.SELF_EVOLUTION_WORKER_SIGNING_SECRET }}
         run: |
@@ -55,7 +59,7 @@ jobs:
             --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL --cap-add SETUID --cap-add SETGID \
             --security-opt no-new-privileges --pids-limit 512 --memory 10g --cpus 2 \
             -p 127.0.0.1:8080:8080 \
-            -e GEMINI_API_KEY -e ENGINEERING_MODEL \
+            -e GEMINI_API_KEY -e ENGINEERING_MODEL -e ANTHROPIC_API_KEY -e ANTHROPIC_REVIEW_MODEL -e REVIEW_MODEL \
             -e SELF_EVOLUTION_WORKER_TOKEN -e SELF_EVOLUTION_WORKER_SIGNING_SECRET \
             -e SANDBOX_NETWORK_POLICY=restricted frocia-audit-worker
           for i in $(seq 1 30); do

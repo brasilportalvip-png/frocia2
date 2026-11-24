@@ -18,6 +18,9 @@ const runner = new ExternalAuditRunner({
 });
 
 if (process.argv.includes('--check')) {
+  // Auditorias semanais vencidas viram pedidos na fila (e a execucao segue para processa-las).
+  const scheduled = await service.enqueueDueSchedules();
+  if (scheduled) console.log('Auditorias semanais colocadas na fila:', scheduled);
   const queue = await runner.pending();
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `has_jobs=${String(queue.length > 0)}\n`);
   console.log('Auditorias pendentes:', queue.length);

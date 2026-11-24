@@ -37,7 +37,22 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
       if (!findings.length) return `🔍 ${event.summary || ''}\n\nNão achei defeitos com evidência suficiente para corrigir.`;
       const top = findings.slice(0, 12).map(f => `- ${SEVERITY[f.severity]} · ${f.title}${f.file ? ` — \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}`);
       const more = findings.length > 12 ? `\n- …e mais ${findings.length - 12} (todos vão na descrição do Pull Request).` : '';
-      return `🔍 **Achei ${findings.length} problema(s):**\n${top.join('\n')}${more}\n\n${event.summary || ''}\n\nAgora vou provar cada um com teste antes de corrigir.`;
+      const team = Array.isArray(event.specialists) && event.specialists.length
+        ? `\nEspecialistas: ${event.specialists.map((s: any) => `${s.label} ${s.ok ? `(${s.count})` : '(não respondeu)'}`).join(', ')}.`
+        : '';
+      return `🔍 **Achei ${findings.length} problema(s):**${team}\n${top.join('\n')}${more}\n\n${event.summary || ''}\n\nAgora vou provar cada um com teste antes de corrigir.`;
+    }
+    case 'browser_before': {
+      if (!event.applicable) return `🌐 Teste no navegador: não se aplica aqui (${event.reason || 'sem build de site'}).`;
+      const pages = (event.pages || []) as Array<{ path: string; errors: number }>;
+      const withErrors = pages.filter(p => p.errors > 0);
+      return `🌐 **Abri o site no navegador (Chromium) antes de mexer:** ${pages.length} página(s) visitada(s)${withErrors.length ? `, ${withErrors.length} já com erro antes da auditoria (${withErrors.map(p => p.path).join(', ')})` : ', sem erros'}. Toda correção vai ser conferida de novo no navegador: erro novo desfaz a correção.`;
+    }
+    case 'lock': {
+      const tests = (event.tests || []) as string[];
+      return tests.length
+        ? `🔒 **Travei o comportamento atual** dos arquivos que vão mudar com ${tests.length} teste(s) que passam agora (${tests.map(t => `\`${t}\``).join(', ')}). A correção só fica se eles continuarem passando: assim só o defeito muda.${event.dropped ? ` (${event.dropped} teste(s) de trava descartado(s) por não descreverem o código atual.)` : ''}`
+        : '🔒 Não consegui travar o comportamento atual com testes; a correção vai depender da prova, das verificações e do revisor.';
     }
     case 'proof_start': {
       const list = (event.findings || []) as AuditFindingSummary[];
@@ -56,7 +71,7 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
       const approved = (event.approved || []) as string[];
       const rejected = (event.rejected || []) as Array<{ path: string; reason: string }>;
       return [
-        `👀 **Revisor independente** (outra IA, que procura mudança de comportamento e de regra de negócio): ${approved.length} arquivo(s) aprovado(s), ${rejected.length} rejeitado(s).`,
+        `👀 **Revisor independente${event.reviewer ? ` (${event.reviewer})` : ''}**, que procura mudança de comportamento e de regra de negócio: ${approved.length} arquivo(s) aprovado(s), ${rejected.length} rejeitado(s).`,
         ...approved.map(p => `- ✅ \`${p}\``),
         ...rejected.map(r => `- ❌ \`${r.path}\` — ${r.reason} (desfeito)`),
       ].join('\n');
@@ -117,10 +132,23 @@ export function formatAuditFinished(input: {
     tested,
     decide.trim(),
     '',
-    'Confira no GitHub, clique em **Merge** e me diga **"merge ok"** que eu confirmo.',
+    'Agora vou esperar o CI e o preview do PR ficarem prontos antes de te dizer para dar Merge.',
   ].join('\n');
 }
 
 export function formatAuditFailed(label: string, message: string): string {
   return `❌ **A auditoria de ${label} parou:** ${message}\n\nSe quiser, mande o pedido de novo.`;
+}
+
+export function formatCiResult(input: { prNumber: number | null; prUrl: string | null; checks: Array<{ name: string; conclusion: string | null; status: string; url: string }>;
+  statuses: Array<{ context: string; state: string; url: string | null }>; failed: string[]; previewUrl: string | null; timedOut: boolean }): string {
+  const lines = [
+    ...input.checks.map(c => `- ${c.status !== 'completed' ? '⏳' : c.conclusion && ['success', 'neutral', 'skipped'].includes(c.conclusion) ? '✅' : '❌'} ${c.name}${c.url ? ` — ${c.url}` : ''}`),
+    ...input.statuses.map(c => `- ${c.state === 'pending' ? '⏳' : c.state === 'success' ? '✅' : '❌'} ${c.context}${c.url ? ` — ${c.url}` : ''}`),
+  ];
+  if (!lines.length) return `ℹ️ O repositório não tem CI nem preview configurados para o PR #${input.prNumber}: só valem os testes que rodei no executor. Confira o PR e, se estiver de acordo, dê **Merge** e me diga **"merge ok"**.`;
+  const preview = input.previewUrl ? `\n\n🌐 Preview para você ver funcionando antes do Merge: ${input.previewUrl}` : '';
+  if (input.failed.length) return `❌ **O CI do PR #${input.prNumber} falhou** em: ${input.failed.join(', ')}. **Não dê Merge ainda.**\n${lines.join('\n')}${preview}\n\nMe peça "como está a auditoria?" ou mande o erro para o Claude revisar.`;
+  if (input.timedOut) return `⏳ O CI do PR #${input.prNumber} ainda não terminou depois do tempo de espera:\n${lines.join('\n')}${preview}\n\nQuando ficar tudo verde no GitHub, pode dar Merge e me dizer **"merge ok"**.`;
+  return `✅ **CI do PR #${input.prNumber} verde.**\n${lines.join('\n')}${preview}\n\nPode conferir e dar **Merge** (${input.prUrl}) e me dizer **"merge ok"**.`;
 }

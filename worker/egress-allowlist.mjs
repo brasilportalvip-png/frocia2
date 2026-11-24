@@ -35,6 +35,8 @@ export const ALLOWED_EGRESS_HOSTS = Object.freeze([
   'apis.google.com',
   '*.firebaseapp.com',
   '*.firebaseio.com',
+  // Revisor independente de outra empresa (auditoria de projetos externos)
+  'api.anthropic.com',
   // Site e previews
   'portalvipbrasil.com.br',
   'vercel.com',
