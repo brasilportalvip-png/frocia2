@@ -135,8 +135,8 @@ export function addTestsToScript(packageJsonText, testPaths) {
 export function failingFindingIds(output, ids) {
   const failed = new Set();
   const lines = String(output).split('\n');
-  // vitest "× A01: ...", jest "✕ A01: ...", node --test "not ok 2 - A01: ...", mocha "1) A01: ..."
-  const failLine = /(?:^|\s)(?:not ok\b|✗|×|✕|FAIL\b|\d+\)\s)/i;
+  // vitest "× A01: ...", jest "✕ A01: ...", node --test "not ok 2 - A01: ..." (TAP) ou "✖ A01: ..." (spec, padrao do Node 24), mocha "1) A01: ..."
+  const failLine = /(?:^|\s)(?:not ok\b|✖|✗|×|✕|FAIL\b|\d+\)\s)/i;
   for (const line of lines) {
     if (!failLine.test(line)) continue;
     for (const id of ids) if (new RegExp(`\\b${id}\\b`, 'i').test(line)) failed.add(id);
