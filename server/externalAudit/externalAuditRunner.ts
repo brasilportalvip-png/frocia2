@@ -114,7 +114,8 @@ export class ExternalAuditRunner {
     const nonce = randomUUID();
     const fail = async (message: string) => {
       await ref.update({ status: 'failed', lease: null, error: message.slice(0, 500), updatedAt: this.service.now() });
-      await this.service.postMessage(doc, formatAuditFailed(doc.label, message));
+      try { await this.service.postMessage(doc, formatAuditFailed(doc.label, message)); }
+      finally { await ref.update({ closedAt: this.service.now() }).catch(() => undefined); }
       this.log({ auditId: doc.id, status: 'failed', message });
       return 'failed' as const;
     };
@@ -171,6 +172,17 @@ export class ExternalAuditRunner {
     };
     await ref.update({ status: 'completed', lease: null, result, error: null, updatedAt: this.service.now() });
     const completed = { ...doc, status: 'completed', result } as ExternalAuditDoc;
+    try {
+      await this.finish(doc, completed, result, payload, deadline);
+    } finally {
+      // Avisa a tela que a auditoria terminou de falar: ela para de atualizar depois desta.
+      await ref.update({ closedAt: this.service.now(), updatedAt: this.service.now() }).catch(() => undefined);
+    }
+    return 'completed';
+  }
+
+  /** Abre o PR, escreve a mensagem final e espera o CI. */
+  private async finish(doc: ExternalAuditDoc, completed: ExternalAuditDoc, result: NonNullable<ExternalAuditDoc['result']>, payload: any, deadline: number) {
     const pr = result.changedFiles.length ? await this.service.openPullRequest(completed) : null;
     await this.service.postMessage(completed, formatAuditFinished({
       label: doc.label, prUrl: pr?.url || null, prNumber: pr?.number || null, changedFiles: result.changedFiles,
@@ -180,7 +192,6 @@ export class ExternalAuditRunner {
     }));
     this.log({ auditId: doc.id, status: 'completed', findings: result.findingsCount, changedFiles: result.changedFiles.length, pr: pr?.url || null });
     if (pr?.url) await this.watchChecks({ ...completed, pr }, deadline);
-    return 'completed';
   }
 
   private async workerHealthy(): Promise<boolean> {

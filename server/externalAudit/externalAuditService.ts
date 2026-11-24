@@ -67,6 +67,8 @@ export interface ExternalAuditDoc {
   };
   pr: null | { number: number | null; url: string | null; error: string | null; installUrl: string | null; at: number; headSha?: string | null };
   merge: null | { status: string; number: number | null; url: string | null; mergedAt: string | null; checkedAt: number };
+  /** Quando a última mensagem da auditoria (final / resultado do CI) já foi escrita na conversa. */
+  closedAt?: number | null;
   error: string | null;
 }
 
@@ -326,7 +328,10 @@ export class ExternalAuditService {
   /** Para a tela atualizar a conversa sozinha enquanto a auditoria anda. */
   async liveState(uid: string, conversationId: string): Promise<{ active: boolean; version: string }> {
     const audits = await this.forConversation(uid, conversationId);
-    const active = audits.some(a => a.status === 'queued' || a.status === 'running');
+    // Continua "ao vivo" depois de concluir/falhar até a última mensagem (PR, resultado do CI) ser escrita:
+    // senão a tela para de atualizar antes do aviso final. Limite de 45 min se o executor sumir.
+    const closing = (a: ExternalAuditDoc) => (a.status === 'completed' || a.status === 'failed') && !a.closedAt && this.now() - (a.updatedAt || 0) < 45 * 60_000;
+    const active = audits.some(a => a.status === 'queued' || a.status === 'running' || closing(a));
     return { active, version: audits.map(a => `${a.id}:${a.status}:${a.messageCount}`).join('|') };
   }
 

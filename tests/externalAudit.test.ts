@@ -690,7 +690,12 @@ describe('auditoria externa: andamento ao vivo na conversa', () => {
     expect(ctx.messages().every(m => m.conversationId === 'conv1' && m.userId === 'admin1')).toBe(true);
     const done = ctx.rows.get('external_audits')!.get(queued.id) as ExternalAuditDoc;
     expect(done).toMatchObject({ status: 'completed', pr: { number: 7 } });
+    expect(done.closedAt).toBeGreaterThan(0);
     expect((await ctx.service.liveState('admin1', 'conv1')).active).toBe(false);
+    // Concluída mas ainda escrevendo o final (PR/CI): a tela continua atualizando.
+    ctx.rows.get('external_audits')!.set(queued.id, { ...done, closedAt: null, updatedAt: Date.now() });
+    expect((await ctx.service.liveState('admin1', 'conv1')).active).toBe(true);
+    ctx.rows.get('external_audits')!.set(queued.id, done);
 
     // "merge ok" antes do merge: avisa que falta; depois do merge: confirma.
     pulls.push({ number: 7, state: 'open', head: { ref: done.result!.branch }, html_url: 'https://github.com/dono/app/pull/7' });
