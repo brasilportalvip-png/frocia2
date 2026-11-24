@@ -17,6 +17,7 @@ import {
   reviewChange,
   testRuns,
   inferTestCommand,
+  runAllChecks,
   addTestScript,
   callersOf,
 } from '../worker/external-audit.mjs';
@@ -383,6 +384,24 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     expect(inferTestCommand([{ path: 'src/a.ts' }], {})).toBeNull();
     expect(inferTestCommand([{ path: 'tests/a.test.ts' }], { vitest: '^3' })?.script).toBe('vitest run');
     expect(inferTestCommand([{ path: 'test/a.test.mjs' }], {})).toMatchObject({ command: 'node', args: ['--test', 'test/**/*.test.mjs'] });
+  });
+
+  it('npm recusa por conflito de peer dependencies (site feito com bun): instala com --legacy-peer-deps e segue', async () => {
+    const files = ['src/a.ts', 'bun.lock', 'tsconfig.json', 'tests/a.test.ts'].map(path => ({ path }));
+    const plan: any = planChecks(files, JSON.stringify({ scripts: { lint: 'tsc --noEmit', build: 'vite build' }, devDependencies: { tsx: '1', typescript: '5' } }));
+    expect(plan.checks.map((c: any) => c.id)).toEqual(['typecheck', 'test', 'build']); // "lint": "tsc --noEmit" não roda duas vezes
+    const calls: string[] = [];
+    const runner = async (cmd: string, args: string[]) => {
+      calls.push(`${cmd} ${args.join(' ')}`);
+      if (args[0] === 'install' && !args.includes('--legacy-peer-deps')) return { exitCode: 1, stdout: '', stderr: 'npm error code ERESOLVE\nnpm error ERESOLVE could not resolve' };
+      return { exitCode: 0, stdout: 'ok', stderr: '' };
+    };
+    const results = await runAllChecks(runner as any, '/r', plan, { cleanup: async () => 0 });
+    expect(results.every((r: any) => r.passed)).toBe(true);
+    expect(results[0].command).toBe('npm install --legacy-peer-deps');
+    expect(plan.notes.join(' ')).toMatch(/--legacy-peer-deps/);
+    await runAllChecks(runner as any, '/r', plan, { cleanup: async () => 0 });
+    expect(calls.filter(c => c.startsWith('npm install')).at(-1)).toContain('--legacy-peer-deps'); // as próximas já instalam assim
   });
 
   it('teste-prova fora do que o "npm test" roda não conta (ex.: gravado em e2e/)', () => {
