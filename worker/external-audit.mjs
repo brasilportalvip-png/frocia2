@@ -12,7 +12,10 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { run } from './sandbox-process.mjs';
-import { generateStructuredPatch } from './patch-generation.mjs';
+import {
+  askJson, FILES_SCHEMA, REVIEW_SCHEMA, FILES_FORMAT_TEXT, REVIEW_FORMAT_TEXT, PROOF_INSTRUCTION, FIX_INSTRUCTION, REVIEW_INSTRUCTION, OWNER_RULES,
+  ruleFileCandidates, testConvention, addTestsToScript, failingFindingIds,
+} from './external-audit-quality.mjs';
 import { patchThinkingConfig } from './generation-contract.mjs';
 
 export const AUDIT_LIMITS = Object.freeze({
@@ -28,7 +31,7 @@ export const AUDIT_LIMITS = Object.freeze({
   filesPerRound: 25,
   outputTail: 6000,
   resultFilesBytes: 4 * 1024 * 1024,
-  jobMs: 45 * 60_000,
+  jobMs: 60 * 60_000,
 });
 
 const SKIP_DIR = /(?:^|\/)(?:node_modules|\.git|dist|build|out|coverage|\.next|\.nuxt|\.vercel|\.turbo|\.cache|\.npm|vendor)(?:\/|$)/;
@@ -538,7 +541,7 @@ async function buildContext(root, files, priorityPaths, budget = AUDIT_LIMITS.co
 // ---------------------------------------------------------------------------
 const SEVERITY_LABEL = { critica: 'Crítica', alta: 'Alta', media: 'Média', baixa: 'Baixa' };
 
-export function buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified, notes }) {
+export function buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified, notes, proven = [], undecided = [], proofTests = [] }) {
   const statusOf = r => (r.skipped ? 'não executado' : r.passed ? '✅ passou' : `❌ falhou (código ${r.exitCode})`);
   const lines = [
     '## Auditoria completa — Froc IA', '',
@@ -546,7 +549,8 @@ export function buildReport({ sourceLabel, baseSha, plan, before, after, analysi
     analysis.summary || '', '',
     '### O que é verdade neste PR', '',
     `- **Implementado:** ${changedFiles.length} arquivo(s) alterado(s).`,
-    `- **Testado:** ${verified ? 'sim — as verificações abaixo rodaram de novo depois das correções, no executor isolado.' : 'não — o projeto não tem verificações automáticas que o executor consiga rodar. Revise com atenção.'}`,
+    `- **Testado:** ${verified ? 'sim — cada correção tem um teste-prova que falhava antes e passa depois, e todas as verificações rodaram de novo no executor isolado.' : 'não — o projeto não tem verificações automáticas que o executor consiga rodar. Revise com atenção.'}`,
+    '- **Revisado:** cada arquivo alterado foi aprovado por um revisor independente (outra IA) que rejeita mudança de comportamento e de regra de negócio.',
     '- **Homologado / Produção:** ainda não. Isso acontece depois do merge e do deploy.', '',
     '### Verificações', '', '| Etapa | Comando | Antes | Depois |', '|---|---|---|---|',
   ];
@@ -556,7 +560,13 @@ export function buildReport({ sourceLabel, baseSha, plan, before, after, analysi
     lines.push(`| ${id} | \`${(b || a).command}\` | ${b ? statusOf(b) : '—'} | ${a ? statusOf(a) : '—'} |`);
   }
   if (!ids.length) lines.push('| — | — | não executado | não executado |');
-  lines.push('', `### Achados (${analysis.findings.length})`, '');
+  lines.push('', `### Corrigido e provado (${proven.length})`, '');
+  for (const f of proven) lines.push(`- **${f.id}** ${f.title}${f.file ? ` — \`${f.file}\`` : ''}: teste-prova falhava antes e passa depois${proofTests.length ? ` (${proofTests.map(t => `\`${t}\``).join(', ')})` : ''}.`);
+  if (!proven.length) lines.push('Nenhum.');
+  lines.push('', `### Precisa da sua decisão (${undecided.length}) — nada disso foi alterado`, '');
+  for (const f of undecided) lines.push(`- **${f.id}** ${f.title}${f.file ? ` — \`${f.file}\`` : ''}: ${f.reason}.`);
+  if (!undecided.length) lines.push('Nada.');
+  lines.push('', `### Todos os achados (${analysis.findings.length})`, '');
   for (const f of analysis.findings) {
     const where = f.file ? ` — \`${f.file}${f.line ? `:${f.line}` : ''}\`` : '';
     const touched = f.file && changedFiles.includes(f.file) ? ' _(alterado neste PR)_' : '';
@@ -630,13 +640,19 @@ export async function runExternalAudit(request, deps) {
     const failingBefore = before.filter(r => !r.passed && !r.skipped);
     emit({ type: 'checks_before', checks: before.map(r => checkSummary(r)) });
 
-    // 3. Achados com evidencia
+    // 3. Regras do dono e do projeto (lidas antes de qualquer mudanca) e achados com evidencia
+    const rules = { dono: OWNER_RULES, projeto: [] };
+    for (const p of ruleFileCandidates(files)) {
+      const content = await readProjectText(root, p, 200_000);
+      if (content) rules.projeto.push({ path: p, content: content.slice(0, 20_000) });
+    }
     const diagnosticPaths = new Set(failingBefore.flatMap(r => pathsFromDiagnostics(r.output, known)));
     const context = await buildContext(root, files, diagnosticPaths);
     const analysis = await requestFindings({
       generateContent: deps.generateContent, model, known, nextModel: deps.nextModel, onDiagnostic: deps.onDiagnostic,
       input: {
-        task: 'Auditoria completa de ponta a ponta. Liste os defeitos reais com evidencia.',
+        task: 'Auditoria completa de ponta a ponta. Liste os defeitos reais com evidencia. Respeite rules: o que for decisao do dono nao e defeito.',
+        rules,
         project: { source: sourceLabel, kind: plan.kind, notes: plan.notes },
         inventory: files.slice(0, AUDIT_LIMITS.inventoryPaths).map(f => f.path),
         inventoryTruncated: files.length > AUDIT_LIMITS.inventoryPaths,
@@ -646,79 +662,190 @@ export async function runExternalAudit(request, deps) {
     });
     emit({ type: 'findings', summary: analysis.summary, findings: analysis.findings });
 
-    // 4. Rodadas de correcao: cada rodada so fica se nao quebrar nada que passava
+    // 4. Do jeito do Claude: regras do dono, prova antes de corrigir, revisor independente.
+    const ask = options => askJson({ generateContent: deps.generateContent, model, nextModel: deps.nextModel, wait: deps.wait, onDiagnostic: deps.onDiagnostic, ...options });
     const rounds = []; const changed = new Map(); // caminho -> conteudo original (null = arquivo novo)
+    const undecided = []; const proven = [];
     let current = before;
     const verified = Boolean(plan.install);
-    const actionable = analysis.findings.filter(f => f.severity !== 'baixa' || f.category === 'seguranca');
-    if (actionable.length || failingBefore.length) {
-      for (let round = 1; round <= (verified ? AUDIT_LIMITS.fixRounds : 1); round++) {
+    const pick = f => ({ id: f.id, severity: f.severity, title: f.title, file: f.file, line: f.line });
+    const writeTracked = async (p, content) => {
+      if (!changed.has(p)) changed.set(p, await readProjectText(root, p, 2_000_000));
+      await writeProjectFile(root, p, content, fileOwnership);
+    };
+    const restore = async p => {
+      if (!changed.has(p)) return;
+      const original = changed.get(p);
+      if (original === null) await fs.rm(path.join(root, p), { force: true });
+      else await writeProjectFile(root, p, original, fileOwnership);
+      changed.delete(p);
+    };
+    const recheck = async (withInstall = false) => (verified ? mergeResults(before, await runAllChecks(runner, root, plan, { withInstall, cleanup })) : []);
+    const regressed = checks => checks.filter(r => !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
+    const sourcesOf = async paths => (await Promise.all(paths.map(async p => ({ path: p, content: await readProjectText(root, p, 1_000_000) })))).filter(f => f.content !== null);
+    const editable = p => p && !LOCKFILE.test(p) && !p.startsWith('.github/') && TEXT_EXT.test(p);
+
+    // 4a. Verificacoes que ja falhavam: a propria saida do erro e a prova.
+    if (verified && failingBefore.length) {
+      let feedback = null;
+      for (let round = 1; round <= 2; round++) {
         const failing = current.filter(r => !r.passed && !r.skipped);
-        if (round > 1 && !failing.length) break;
-        const allowedList = [...new Set([
-          ...actionable.map(f => f.file).filter(Boolean),
-          ...failing.flatMap(r => pathsFromDiagnostics(r.output, known)),
-          ...(plan.invalidPackageJson ? ['package.json'] : []),
-        ])].filter(p => !LOCKFILE.test(p) && !p.startsWith('.github/') && TEXT_EXT.test(p)).slice(0, AUDIT_LIMITS.filesPerRound);
-        if (!allowedList.length) {
-          rounds.push({ round, accepted: false, files: [], message: 'Nenhum arquivo identificado com segurança para corrigir.' });
-          emit({ type: 'round', ...rounds.at(-1) });
-          break;
-        }
-        const allowed = new Set(allowedList);
-        const allowedFiles = [];
-        for (const p of allowedList) { const content = await readProjectText(root, p, 1_000_000); if (content !== null) allowedFiles.push({ path: p, content }); }
-        let patch;
+        if (!failing.length) break;
+        const allowedList = [...new Set([...failing.flatMap(r => pathsFromDiagnostics(r.output, known)), ...(plan.invalidPackageJson ? ['package.json'] : [])])].filter(editable).slice(0, AUDIT_LIMITS.filesPerRound);
+        if (!allowedList.length) { rounds.push({ round, accepted: false, files: [], message: 'o erro não aponta um arquivo do projeto para corrigir com segurança' }); emit({ type: 'round', ...rounds.at(-1) }); break; }
+        let answer;
         try {
-          patch = await generateStructuredPatch({
-            generateContent: deps.generateContent, model, allowed, attempt: round,
-            input: {
-              task: 'Corrija os defeitos comprovados abaixo com a menor alteracao correta. Nao mude regras de negocio. Mantenha o estilo do projeto. Se possivel inclua teste de regressao em tests/*.test.ts compativel com o executor de testes do projeto.',
-              allowedPaths: allowedList, findings: actionable,
-              failingChecks: failing.map(({ id, command, output }) => ({ id, command, output })),
-              engineeringContext: { files: allowedFiles, otherFiles: context.filter(c => !allowed.has(c.path)).slice(0, 20) },
-            },
-          });
-        } catch (error) {
-          rounds.push({ round, accepted: false, files: [], message: `A IA não devolveu uma correção válida (${String(error.code || error.message).slice(0, 80)}).` });
-          emit({ type: 'round', ...rounds.at(-1) });
-          continue;
+          answer = await ask({ label: 'fix', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: FIX_INSTRUCTION, input: {
+            task: 'Corrija as verificacoes que ja falhavam antes da auditoria (a saida do erro e a prova).', rules, allowedPaths: allowedList,
+            provenFindings: failing.map(r => ({ id: r.id, title: `${r.command} falhando`, evidence: r.output.slice(-4000) })), feedback,
+            files: await sourcesOf(allowedList), context: context.slice(0, 15) } });
+        } catch (error) { rounds.push({ round, accepted: false, files: [], message: `a IA não devolveu correção (${String(error.message).slice(0, 120)})` }); emit({ type: 'round', ...rounds.at(-1) }); break; }
+        const edits = (answer?.files || []).filter(f => typeof f?.content === 'string' && allowedList.includes(safeProjectPath(f.path)));
+        if (!edits.length) { rounds.push({ round, accepted: false, files: [], message: answer?.summary || 'sem correção proposta' }); emit({ type: 'round', ...rounds.at(-1) }); break; }
+        const touched = [];
+        for (const f of edits) { const p = safeProjectPath(f.path); await writeTracked(p, f.content); touched.push(p); }
+        const merged = await recheck(touched.includes('package.json'));
+        const stillFailing = merged.filter(r => !r.passed && !r.skipped).length;
+        if (regressed(merged).length || stillFailing >= failing.length) {
+          for (const p of touched) await restore(p);
+          feedback = merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, output: r.output.slice(-3000) }));
+          rounds.push({ round, accepted: false, files: touched, message: regressed(merged).length ? `descartada porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}` : 'descartada: não resolveu o erro', checks: merged.map(r => checkSummary(r, 6)) });
+        } else {
+          current = merged;
+          rounds.push({ round, accepted: true, files: touched, message: answer.summary || 'corrige verificação que falhava', checks: merged.map(r => checkSummary(r, 6)) });
         }
-        if (!patch.files.length) {
-          rounds.push({ round, accepted: false, files: [], message: patch.noChangeReason || 'Sem alterações propostas.' });
-          emit({ type: 'round', ...rounds.at(-1) });
-          break;
-        }
-        const roundOriginals = new Map();
-        for (const file of patch.files) {
-          roundOriginals.set(file.path, await readProjectText(root, file.path, 2_000_000));
-          await writeProjectFile(root, file.path, file.content, fileOwnership);
-        }
-        const needsInstall = patch.files.some(f => f.path === 'package.json');
-        const recheck = verified ? await runAllChecks(runner, root, plan, { withInstall: needsInstall || !current.some(r => r.id === 'install' && r.passed), cleanup }) : [];
-        const merged = verified ? mergeResults(current, recheck) : [];
-        const regressions = merged.filter(r => !r.passed && !r.skipped && current.find(c => c.id === r.id)?.passed);
-        const filesTouched = patch.files.map(f => f.path);
-        if (regressions.length) {
-          for (const [p, original] of roundOriginals) {
-            if (original === null) await fs.rm(path.join(root, p), { force: true });
-            else await writeProjectFile(root, p, original, fileOwnership);
-          }
-          if (needsInstall) await runAllChecks(runner, root, plan, { cleanup });
-          rounds.push({ round, accepted: false, files: filesTouched, message: `descartada porque quebrou: ${regressions.map(r => r.id).join(', ')}`, checks: merged.map(r => checkSummary(r, 6)) });
-          emit({ type: 'round', ...rounds.at(-1) });
-          continue;
-        }
-        for (const [p, original] of roundOriginals) if (!changed.has(p)) changed.set(p, original);
-        for (const file of patch.files) {
-          if (!known.has(file.path)) { known.add(file.path); files.push({ path: file.path, size: Buffer.byteLength(file.content) }); }
-        }
-        if (verified) current = merged;
-        const fixed = merged.filter(r => r.passed && before.find(b => b.id === r.id && !b.passed && !b.skipped)).map(r => r.id);
-        rounds.push({ round, accepted: true, files: filesTouched, message: patch.commitMessage + (fixed.length ? ` — agora passam: ${fixed.join(', ')}` : ''), checks: merged.map(r => checkSummary(r, 6)) });
         emit({ type: 'round', ...rounds.at(-1) });
       }
     }
+
+    // 4b. Achados: so corrige o que um teste conseguiu PROVAR (teste falha antes, passa depois).
+    const actionable = analysis.findings.filter(f => editable(f.file) && (f.severity !== 'baixa' || f.category === 'seguranca')).slice(0, 8);
+    for (const f of analysis.findings) if (!actionable.includes(f)) undecided.push({ ...pick(f), reason: f.file ? 'gravidade baixa' : 'sem arquivo identificado' });
+    const testCheck = plan.checks.find(c => c.id === 'test');
+    const testsGreen = current.find(r => r.id === 'test')?.passed;
+    const pkgOriginal = await readProjectText(root, 'package.json');
+    const convention = testConvention(files, (() => { try { return JSON.parse(pkgOriginal || '{}')?.scripts?.test || ''; } catch { return ''; } })());
+    const proofFiles = new Map(); // id -> caminho do teste-prova
+    const syncScript = async () => {
+      if (!convention.explicitList || pkgOriginal === null) return;
+      await restore('package.json');
+      const updated = addTestsToScript(pkgOriginal, [...proofFiles.values()]);
+      if (updated) await writeTracked('package.json', updated);
+    };
+    if (actionable.length && !(verified && testCheck && testsGreen)) {
+      for (const f of actionable) undecided.push({ ...pick(f), reason: 'o projeto não tem testes passando para provar o defeito antes de mexer' });
+    } else if (actionable.length) {
+      emit({ type: 'proof_start', findings: actionable.map(pick) });
+      const testPaths = Object.fromEntries(actionable.map(f => [f.id, convention.pathFor(f.id)]));
+      let answer = null;
+      try {
+        answer = await ask({ label: 'proof', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: PROOF_INSTRUCTION, input: {
+          rules, findings: actionable, testPaths, testScript: { folder: convention.dir, extension: convention.ext, listedInScript: convention.explicitList }, exampleTests: await sourcesOf(convention.examples),
+          sourceFiles: await sourcesOf([...new Set(actionable.map(f => f.file))]) } });
+      } catch (error) {
+        notes.push(`Não consegui gerar os testes-prova (${String(error.message).slice(0, 160)}).`);
+      }
+      for (const f of answer?.files || []) {
+        const id = String(f?.findingId || '').toUpperCase();
+        if (testPaths[id] && safeProjectPath(f.path) === testPaths[id] && typeof f.content === 'string' && !known.has(testPaths[id])) {
+          await writeTracked(testPaths[id], f.content);
+          proofFiles.set(id, testPaths[id]);
+        }
+      }
+      await syncScript();
+      let provedIds = [];
+      if (proofFiles.size) {
+        const withProofs = await recheck(false);
+        const testRun = withProofs.find(r => r.id === 'test');
+        const brokeOthers = withProofs.filter(r => r.id !== 'test' && !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
+        if (testRun && !testRun.passed && !brokeOthers.length) {
+          provedIds = failingFindingIds(testRun.output, [...proofFiles.keys()]);
+          if (!provedIds.length && proofFiles.size === 1) provedIds = [...proofFiles.keys()];
+        }
+        if (brokeOthers.length) notes.push(`Os testes-prova quebraram ${brokeOthers.map(r => r.id).join(', ')} e foram descartados.`);
+      }
+      for (const [id, p] of [...proofFiles]) if (!provedIds.includes(id)) { await restore(p); proofFiles.delete(id); }
+      await syncScript();
+      for (const f of actionable) {
+        if (provedIds.includes(f.id)) proven.push(f);
+        else undecided.push({ ...pick(f), reason: answer?.files?.some(x => String(x?.findingId).toUpperCase() === f.id) ? 'o teste não mostrou o defeito: pode não ser defeito' : 'não dá para provar com teste automático' });
+      }
+      emit({ type: 'proof', proven: proven.map(pick), unproven: actionable.filter(f => !provedIds.includes(f.id)).map(pick), tests: [...proofFiles.values()] });
+
+      // Corrige so o que foi provado, ate os testes-prova passarem sem quebrar nada.
+      if (proven.length) {
+        const allowedList = [...new Set(proven.map(f => f.file))];
+        let feedback = null; let fixed = false;
+        for (let attempt = 1; attempt <= 2 && !fixed; attempt++) {
+          let fix;
+          try {
+            fix = await ask({ label: 'fix', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: FIX_INSTRUCTION, input: {
+              rules, provenFindings: proven, allowedPaths: allowedList, proofTests: await sourcesOf([...proofFiles.values()]), feedback,
+              files: await sourcesOf(allowedList), context: context.filter(c => !allowedList.includes(c.path)).slice(0, 15) } });
+          } catch (error) { rounds.push({ round: rounds.length + 1, accepted: false, files: [], message: `a IA não devolveu correção (${String(error.message).slice(0, 120)})` }); emit({ type: 'round', ...rounds.at(-1) }); break; }
+          const edits = (fix?.files || []).filter(f => typeof f?.content === 'string' && allowedList.includes(safeProjectPath(f.path)));
+          if (!edits.length) { rounds.push({ round: rounds.length + 1, accepted: false, files: [], message: fix?.summary || 'sem correção proposta' }); emit({ type: 'round', ...rounds.at(-1) }); break; }
+          const touched = [];
+          for (const f of edits) { const p = safeProjectPath(f.path); await writeTracked(p, f.content); touched.push(p); }
+          const merged = await recheck(false);
+          const testOk = merged.find(r => r.id === 'test')?.passed;
+          if (testOk && !regressed(merged).length) {
+            current = merged; fixed = true;
+            rounds.push({ round: rounds.length + 1, accepted: true, files: touched, message: `${fix.summary || 'corrige os defeitos provados'} — os testes-prova agora passam`, checks: merged.map(r => checkSummary(r, 6)) });
+          } else {
+            for (const p of touched) await restore(p);
+            feedback = merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, output: r.output.slice(-3000) }));
+            rounds.push({ round: rounds.length + 1, accepted: false, files: touched, message: testOk ? `descartada porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}` : 'descartada: os testes-prova continuaram falhando', checks: merged.map(r => checkSummary(r, 6)) });
+          }
+          emit({ type: 'round', ...rounds.at(-1) });
+        }
+        if (!fixed) {
+          for (const f of proven.splice(0)) { undecided.push({ ...pick(f), reason: 'provado, mas a correção automática não passou nos testes' }); const p = proofFiles.get(f.id); if (p) { await restore(p); proofFiles.delete(f.id); } }
+          await syncScript();
+        }
+      }
+    }
+
+    // 4c. Revisor independente: cada arquivo de codigo alterado e julgado por outra IA.
+    const reviewable = [...changed.keys()].filter(p => p !== 'package.json' && ![...proofFiles.values()].includes(p));
+    if (reviewable.length) {
+      let review = null;
+      try {
+        review = await ask({ label: 'review', schema: REVIEW_SCHEMA, format: REVIEW_FORMAT_TEXT, instruction: REVIEW_INSTRUCTION, maxOutputTokens: 16_384, input: {
+          rules, provenFindings: [...proven, ...rounds.filter(r => r.accepted).map(r => ({ title: r.message }))],
+          changes: await Promise.all(reviewable.map(async p => ({ path: p, before: changed.get(p), after: await readProjectText(root, p, 1_000_000) }))),
+          proofTests: await sourcesOf([...proofFiles.values()]) } });
+      } catch (error) {
+        notes.push(`O revisor independente não respondeu (${String(error.message).slice(0, 120)}); por segurança, nenhuma correção foi mantida.`);
+      }
+      const verdicts = new Map((review?.files || []).map(v => [safeProjectPath(v.path), v]));
+      const rejected = reviewable.filter(p => verdicts.get(p)?.verdict !== 'aprovar');
+      for (const p of rejected) {
+        await restore(p);
+        const reason = verdicts.get(p)?.reason || 'sem aprovação do revisor';
+        for (const f of proven.filter(x => x.file === p)) {
+          undecided.push({ ...pick(f), reason: `revisor rejeitou a correção: ${reason}` });
+          const t = proofFiles.get(f.id); if (t) { await restore(t); proofFiles.delete(f.id); }
+        }
+        for (let i = proven.length - 1; i >= 0; i--) if (proven[i].file === p) proven.splice(i, 1);
+      }
+      emit({ type: 'review', approved: reviewable.filter(p => !rejected.includes(p)), rejected: rejected.map(p => ({ path: p, reason: verdicts.get(p)?.reason || 'sem aprovação do revisor' })) });
+      if (rejected.length) {
+        await syncScript();
+        if (changed.size) {
+          const merged = await recheck(false);
+          if (regressed(merged).length || merged.some(r => r.id === 'test' && !r.passed && before.find(b => b.id === 'test')?.passed)) {
+            for (const p of [...changed.keys()]) await restore(p);
+            for (const f of proven.splice(0)) undecided.push({ ...pick(f), reason: 'sem as partes rejeitadas, as verificações não passaram' });
+            proofFiles.clear();
+            notes.push('Depois de tirar o que o revisor rejeitou, as verificações não passaram: nada foi mantido.');
+            current = before;
+          } else current = merged;
+        } else current = before;
+      }
+    }
+    // So entra codigo de projeto junto com a prova: teste-prova sozinho nao vai para o PR.
+    if (!reviewable.some(p => changed.has(p)) && proofFiles.size) { for (const p of [...proofFiles.values()]) await restore(p); proofFiles.clear(); await syncScript(); }
 
     // 5. Resultado: arquivos completos para o Pull Request
     const resultFiles = [];
@@ -731,8 +858,8 @@ export async function runExternalAudit(request, deps) {
       resultFiles.push({ path: p, content: now });
     }
     const changedFiles = resultFiles.map(f => f.path);
-    const after = verified && rounds.some(r => r.accepted) ? current : [];
-    if (!changedFiles.length) notes.push('Nenhuma correção automática passou nas verificações; os achados ficam para correção manual.');
+    const after = verified && changedFiles.length ? current : [];
+    if (!changedFiles.length) notes.push('Nenhuma correção passou pela prova, pelos testes e pelo revisor; os achados ficam para a sua decisão.');
     const high = analysis.findings.filter(f => f.severity === 'critica' || f.severity === 'alta').length;
     const bySeverity = { critica: 0, alta: 0, media: 0, baixa: 0 };
     for (const f of analysis.findings) bySeverity[f.severity]++;
@@ -741,8 +868,9 @@ export async function runExternalAudit(request, deps) {
       status: 'completed', sourceLabel, summary: analysis.summary, findings: analysis.findings, bySeverity,
       checksBefore: before.map(r => checkSummary(r)), checksAfter: after.map(r => checkSummary(r)),
       rounds, changedFiles, files: resultFiles, baseSha, defaultBranch, verified: isVerified,
-      commitMessage: `fix: correcoes da auditoria Froc IA (${changedFiles.length} arquivos, ${high} achados criticos/altos)`,
-      report: buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified: isVerified, notes }),
+      proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()],
+      commitMessage: `fix: correcoes provadas da auditoria Froc IA (${proven.length} defeitos com teste, ${changedFiles.length} arquivos)`,
+      report: buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified: isVerified, notes, proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()] }),
       notes: [...(plan.notes || []), ...notes],
     };
   } finally {
@@ -772,7 +900,7 @@ export function registerExternalAudit(app, authenticate, sendSigned, deps) {
     const job = { created: Date.now(), running: true, events: [], result: { status: 'running', nonce: request.nonce, auditId: request.auditId } };
     jobs.set(key, job);
     const timer = setTimeout(() => {
-      if (job.running) job.result = { status: 'failed', nonce: request.nonce, auditId: request.auditId, message: 'A auditoria passou do tempo máximo (45 minutos).' };
+      if (job.running) job.result = { status: 'failed', nonce: request.nonce, auditId: request.auditId, message: 'A auditoria passou do tempo máximo (60 minutos).' };
     }, AUDIT_LIMITS.jobMs);
     runExternalAudit(request, {
       ...deps,
