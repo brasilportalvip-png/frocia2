@@ -351,9 +351,12 @@ export function planChecks(files, packageJsonText) {
   const checks = [];
   const script = name => typeof scripts[name] === 'string' && scripts[name].trim();
   const typecheck = ['typecheck', 'type-check', 'check-types', 'tsc'].find(script);
+  // "lint": "tsc --noEmit" ja e a checagem de tipos: nao roda duas vezes (vira o typecheck).
+  const lintIsTsc = /^\s*(?:npx\s+)?tsc(?:\s+-p\s+\S+)?\s+--noEmit\s*$/.test(script('lint') || '');
   if (typecheck) checks.push({ id: 'typecheck', args: ['run', typecheck], display: `npm run ${typecheck}` });
+  else if (lintIsTsc) checks.push({ id: 'typecheck', args: ['run', 'lint'], display: 'npm run lint' });
   else if (names.has('tsconfig.json') && deps.typescript) checks.push({ id: 'typecheck', command: 'npx', args: ['--no-install', 'tsc', '--noEmit'], display: 'npx tsc --noEmit' });
-  if (script('lint')) checks.push({ id: 'lint', args: ['run', 'lint'], display: 'npm run lint' });
+  if (script('lint') && !(lintIsTsc && !typecheck)) checks.push({ id: 'lint', args: ['run', 'lint'], display: 'npm run lint' });
   const inferred = !(script('test') && !NO_TEST_SCRIPT.test(scripts.test)) ? inferTestCommand(files, deps) : null;
   if (!inferred && script('test') && !NO_TEST_SCRIPT.test(scripts.test)) checks.push({ id: 'test', args: ['run', 'test'], display: 'npm test' });
   else if (inferred) {
@@ -390,7 +393,18 @@ async function runChecksInOrder(runner, cwd, plan, withInstall) {
   const results = [];
   if (!plan.install) return results;
   if (withInstall) {
-    const install = await runCheck(runner, cwd, plan.install, 20 * 60_000);
+    let install = await runCheck(runner, cwd, plan.install, 20 * 60_000);
+    // Conflito de peer dependencies (ERESOLVE): bun/yarn/pnpm e a Vercel instalam assim mesmo;
+    // o npm so recusa. Tenta de novo como eles fazem, e passa a instalar sempre assim.
+    if (!install.passed && /ERESOLVE|Conflicting peer dependency|could not resolve dependency/i.test(install.scan || install.output) && !plan.install.args.includes('--legacy-peer-deps')) {
+      const legacy = { ...plan.install, args: [...plan.install.args, '--legacy-peer-deps'], display: `${plan.install.display} --legacy-peer-deps` };
+      const retry = await runCheck(runner, cwd, legacy, 20 * 60_000);
+      if (retry.passed) {
+        plan.install = legacy;
+        plan.notes = [...(plan.notes || []), 'O npm recusou a instalação por conflito de versões entre pacotes (peer dependencies), que o bun/yarn/Vercel aceitam: instalei com --legacy-peer-deps, como eles fazem. Vale alinhar as versões no package.json.'];
+        install = retry;
+      }
+    }
     results.push(install);
     if (!install.passed) {
       for (const check of plan.checks) results.push({ id: check.id, command: check.display, exitCode: null, passed: false, skipped: true, output: 'Não executado: a instalação falhou.' });
