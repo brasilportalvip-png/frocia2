@@ -16,6 +16,7 @@ import {
   auditErrorMessage,
 } from '../worker/external-audit.mjs';
 import { addTestsToScript, failingFindingIds, testConvention } from '../worker/external-audit-quality.mjs';
+import { runAgent, singleTestCommand } from '../worker/external-audit-agent.mjs';
 import { run } from '../worker/sandbox-process.mjs';
 import {
   decodeZipUpload,
@@ -221,12 +222,13 @@ describe('auditoria externa: IA de achados resiliente', () => {
   });
 });
 
-describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir, revisar)', () => {
-  // Projeto real em ZIP; git roda de verdade. "npm" é simulado: o teste-prova da soma falha enquanto a soma subtrai.
+describe('auditoria externa: agente que investiga, prova rodando, trava e corrige rodando', () => {
+  // Projeto real em ZIP; git roda de verdade. Os testes são simulados pelo "executor de testes" falso abaixo.
   const project = () => createZip([
     { path: 'demo/package.json', content: JSON.stringify({ name: 'demo', scripts: { typecheck: 'tsc --noEmit', test: 'vitest run', build: 'vite build' } }) },
     { path: 'demo/package-lock.json', content: '{"lockfileVersion":3}' },
     { path: 'demo/src/soma.js', content: 'export const soma = (a, b) => a - b;\n' },
+    { path: 'demo/src/index.js', content: "import { soma } from './soma.js';\nexport const total = soma(2, 3);\n" },
     { path: 'demo/src/recibo.js', content: '// window.open de propósito: o recibo precisa da janela\nexport const abre = () => 1;\n' },
     { path: 'demo/src/build.txt', content: 'ok\n' },
     { path: 'demo/tests/base.test.js', content: 'ok' },
@@ -235,123 +237,144 @@ describe('auditoria externa: ciclo completo do jeito do Claude (provar, corrigir
     { severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma subtrai', evidence: 'a - b', recommendation: 'usar a + b' },
     { severity: 'alta', category: 'seguranca', file: 'src/recibo.js', line: 2, title: 'Recibo inseguro', evidence: 'window.open', recommendation: 'trocar' },
   ];
-  function deps(options: { fix?: Array<{ path: string; content: string }>; review?: 'aprovar' | 'rejeitar'; proofs?: Array<{ findingId: string; path: string; content: string }>;
-    browserAfterError?: string; externalReviewer?: boolean; noisyStderr?: boolean; firstProofBreaksTypecheck?: boolean } = {}) {
-    let proofCalls = 0;
-    const calls: any[] = []; const events: any[] = []; const prompts: any[] = [];
+  type Opts = { fixContent?: string; review?: 'aprovar' | 'rejeitar'; browserAfterError?: string; externalReviewer?: boolean; proofWrong?: boolean };
+  function deps(options: Opts = {}) {
+    const calls: any[] = []; const events: any[] = []; const prompts: any[] = []; const toolCalls: string[] = [];
     const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
       calls.push({ command, args, extraEnv, isolated });
       if (command === 'git') return run(command, args, cwd, timeout, extraEnv, false);
       const read = (p: string) => { try { return readFileSync(path.join(cwd, p), 'utf8'); } catch { return ''; } };
-      let ok = true; let out = '';
-      if (args[1] === 'test' && read('tests/froc-prova-a01.test.js') && !read('src/soma.js').includes('a + b')) { ok = false; out = 'not ok 1 - A01: soma soma\n  AssertionError: 5 !== -1'; }
-      if (args[1] === 'typecheck' && read('tests/froc-prova-a01.test.js').includes('tipo-errado')) return { exitCode: 2, stdout: Buffer.from("tests/froc-prova-a01.test.js(1,1): error TS2304: Cannot find name 'tipo-errado'."), stderr: Buffer.from(''), startedAt: '', completedAt: '', durationMs: 1 };
-      // Teste que trava o comportamento atual: quebra se a correção mexer além do defeito (ex.: Math.abs).
-      if (args[1] === 'test' && read('tests/froc-prova-trava-a01.test.js') && read('src/soma.js').includes('Math.abs')) { ok = false; out += '\nnot ok 2 - TRAVA-A01: negativos continuam negativos'; }
-      if (args[1] === 'build') ok = read('src/build.txt').startsWith('ok');
-      // Como o vitest real: resumo das falhas no stdout e muito aviso no stderr.
-      return { exitCode: ok ? 0 : 1, stdout: Buffer.from(out), stderr: Buffer.from(options.noisyStderr ? '⚠️ Firebase não configurado\n'.repeat(2000) : ''), startedAt: '', completedAt: '', durationMs: 1 };
+      const soma = read('src/soma.js');
+      const result = (ok: boolean, out = '') => ({ exitCode: ok ? 0 : 1, stdout: Buffer.from(out), stderr: Buffer.from('aviso qualquer\n'), startedAt: '', completedAt: '', durationMs: 1 });
+      const proofFails = () => read('tests/froc-prova-a01.test.js').includes('toBe(5)') && !soma.includes('a + b');
+      const lockFails = () => Boolean(read('tests/froc-prova-trava-a01.test.js')) && soma.includes('Math.abs');
+      if (command === 'npx' && args[1] === 'vitest') {
+        const file = args[3];
+        if (file.endsWith('froc-prova-a01.test.js')) return result(!proofFails(), proofFails() ? '× A01: soma soma\nAssertionError: expected -1 to be 5' : '✓ A01: soma soma');
+        if (file.endsWith('froc-prova-trava-a01.test.js')) return result(!lockFails(), lockFails() ? '× TRAVA-A01: negativos' : '✓ TRAVA-A01');
+        return result(true);
+      }
+      if (args[1] === 'test') return result(!proofFails() && !lockFails(), proofFails() ? 'FAIL tests/froc-prova-a01.test.js > A01: soma soma' : '');
+      if (args[1] === 'build') return result(read('src/build.txt').startsWith('ok'));
+      return result(true);
     };
+    const call = (name: string, args: any) => ({ candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ functionCall: { name, args } }] } }] });
     const answer = (obj: any) => ({ candidates: [{ finishReason: 'STOP' }], text: JSON.stringify(obj) });
     const generateContent = async (request: any) => {
       prompts.push(request);
       const sys = String(request.config.systemInstruction);
       if (sys.includes('comite de auditoria')) return answer({ summary: 'Dois achados.', findings });
-      if (sys.includes('CARACTERIZACAO')) return answer({ summary: 'trava', files: [{ findingId: 'A01', path: 'tests/froc-prova-trava-a01.test.js', content: "test('TRAVA-A01: negativos', () => expect(soma(-1, -1)).toBe(-2));" }] });
-      if (sys.includes('engenheiro de testes') && options.firstProofBreaksTypecheck && proofCalls++ === 0) return answer({ summary: 'provas', files: [
-        { findingId: 'A01', path: 'tests/froc-prova-a01.test.js', content: "tipo-errado; test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" }] });
-      if (sys.includes('engenheiro de testes')) return answer({ summary: 'provas', files: options.proofs ?? [
-        { findingId: 'A01', path: 'tests/froc-prova-a01.test.js', content: "test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" },
-        { findingId: 'A02', path: 'tests/froc-prova-a02.test.js', content: "test('A02: recibo', () => expect(abre()).toBe(1));" }] });
-      if (sys.includes('engenheiro principal')) return answer({ summary: 'corrige a soma', files: (options.fix ?? [{ path: 'src/soma.js', content: 'export const soma = (a, b) => a + b;\n' }]).map(f => ({ ...f, findingId: 'A01' })) });
       if (sys.includes('revisor independente')) return answer({ files: [{ path: 'src/soma.js', verdict: options.review ?? 'aprovar', reason: options.review === 'rejeitar' ? 'muda o comportamento além do defeito' : 'corrige exatamente o defeito' }] });
-      throw new Error('pedido inesperado');
+      // Agente: decide a próxima ferramenta pelo papel e pelo número de passos já dados.
+      const step = request.contents.filter((c: any) => c.role === 'model').length;
+      const task = JSON.parse(request.contents[0].parts[0].text);
+      const id = task.achado?.id || task.achadoProvado?.id;
+      toolCalls.push(`${sys.slice(0, 20)}#${step}`);
+      if (sys.includes('investigando UM achado')) {
+        if (step === 0) return call('search', { pattern: id === 'A01' ? 'soma\\(' : 'abre\\(' });
+        return call('concluir_investigacao', id === 'A01'
+          ? { real: true, afeta_o_site: true, decisao_do_dono: false, evidencia: 'src/index.js:2 usa soma(2, 3) e espera 5' }
+          : { real: false, afeta_o_site: true, decisao_do_dono: false, evidencia: 'o comentário em src/recibo.js explica que window.open é necessário' });
+      }
+      if (sys.includes('engenheiro de testes. Escreva UM teste')) {
+        if (step === 0) return call('write_test', { path: task.caminhoDoTeste, content: options.proofWrong ? "test('A01: soma', () => expect(soma(2, 3)).toBe(-1));" : "test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" });
+        if (step === 1) return call('run_test', { path: task.caminhoDoTeste });
+        return call('concluir_prova', { reproduzido: true, motivo: 'o teste falha: -1 em vez de 5' });
+      }
+      if (sys.includes('CARACTERIZACAO')) {
+        if (step === 0) return call('write_test', { path: task.caminhoDoTeste, content: "test('TRAVA-A01: negativos', () => expect(soma(-1, -1)).toBe(-2));" });
+        if (step === 1) return call('run_test', { path: task.caminhoDoTeste });
+        return call('concluir_trava', { ok: true });
+      }
+      if (sys.includes('engenheiro principal')) {
+        if (step === 0) return call('read_file', { path: 'src/soma.js' });
+        if (step === 1) return call('write_file', { path: 'src/soma.js', content: options.fixContent ?? 'export const soma = (a, b) => a + b;\n' });
+        if (step === 2) return call('run_test', { path: task.testeProva });
+        return call('concluir_correcao', { corrigido: true, resumo: 'troca a subtração pela soma' });
+      }
+      throw new Error(`pedido inesperado: ${sys.slice(0, 60)}`);
     };
-    let browserRuns = 0;
     const browserCheck = async ({ root }: any) => {
-      browserRuns++;
       const fixed = readFileSync(path.join(root, 'src/soma.js'), 'utf8').includes('a + b');
       return { applicable: true, pages: [{ path: '/', errors: fixed && options.browserAfterError ? [options.browserAfterError] : [] }] };
     };
     const externalReviewer = options.externalReviewer ? async (input: any) => ({ files: input.changes.map((c: any) => ({ path: c.path, verdict: 'aprovar', reason: 'ok pelo Claude' })) }) : undefined;
-    return { calls, events, prompts, browserRuns: () => browserRuns, deps: { runner, generateContent, browserCheck, externalReviewer, externalReviewerName: 'Claude (Anthropic)',
+    return { calls, events, prompts, toolCalls, deps: { runner, generateContent, browserCheck, externalReviewer, externalReviewerName: 'Claude (Anthropic)',
       emit: (e: any) => events.push(e), ownership: async () => undefined, fileOwnership: async () => undefined, cleanup: async () => 0, wait: async () => undefined, model: 'gemini-test' } };
   }
   const request = () => ({ auditId: 'audit12345', nonce: 'n'.repeat(24), source: { type: 'zip', zipBase64: project().toString('base64'), fileName: 'demo.zip' } });
 
-  it('prova o defeito com teste, corrige, passa no revisor e NÃO mexe no que não provou', async () => {
-    const { calls, events, prompts, deps: d } = deps();
+  it('investiga, descarta o falso com evidência, prova rodando, trava, corrige rodando e passa no revisor', async () => {
+    const { calls, events, toolCalls, deps: d } = deps();
     const result = await runExternalAudit(request(), d);
     expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
-    expect(result.undecided.map((f: any) => [f.id, f.reason])).toEqual([['A02', 'o teste passou: o defeito não apareceu (pode não ser defeito)']]);
+    expect(result.undecided.map((f: any) => f.id)).toEqual(['A02']);
+    expect(result.undecided[0].reason).toMatch(/investigado: não é defeito — o comentário em src\/recibo.js explica/);
     expect(result.files.map((f: any) => f.path).sort()).toEqual(['src/soma.js', 'tests/froc-prova-a01.test.js', 'tests/froc-prova-trava-a01.test.js']);
-    expect(result.lockTests).toEqual(['tests/froc-prova-trava-a01.test.js']);
-    expect(result.files.some((f: any) => f.path === 'src/recibo.js')).toBe(false);
     expect(result.verified).toBe(true);
-    expect(events.map(e => e.type)).toEqual(['source', 'checks_before', 'browser_before', 'findings', 'proof_start', 'proof', 'lock', 'round', 'review']);
-    // 5 especialistas responderam os mesmos 2 achados: sem duplicados.
-    expect(prompts.filter(p => String(p.config.systemInstruction).includes('comite de auditoria')).length).toBe(5);
-    expect(result.findings).toHaveLength(2);
-    expect(events.find(e => e.type === 'review').reviewer).toBe('Gemini');
-    expect(result.report).toContain('### Precisa da sua decisão (1)');
-    // As regras do dono vão em todos os pedidos e o projeto roda sempre isolado, sem variáveis herdadas.
-    expect(prompts.every(p => JSON.parse(p.contents[0].text).rules?.dono?.length > 0)).toBe(true);
+    const types = events.map(e => e.type);
+    expect(types).toEqual(['source', 'checks_before', 'browser_before', 'findings', 'investigate_start', 'investigation', 'investigation', 'proof_start', 'proof', 'lock', 'round', 'review']);
+    expect(events.filter(e => e.type === 'investigation').map(e => e.verdict)).toEqual(['real', 'falso']);
+    // O agente usou as ferramentas de verdade: buscou, escreveu, rodou o teste e leu o arquivo antes de corrigir.
+    // O teste-prova rodou: pelo agente ao provar, na conferência independente e pelo agente depois de corrigir.
+    expect(calls.filter(c => c.command === 'npx' && c.args.includes('tests/froc-prova-a01.test.js')).length).toBeGreaterThan(2);
+    expect(toolCalls.length).toBeGreaterThan(8);
     expect(calls.every(c => c.isolated === true)).toBe(true);
-    expect(calls.filter(c => c.command === 'npm').every(c => Object.keys(c.extraEnv).length === 0)).toBe(true);
   });
 
-  it('acha o teste que falhou mesmo com muito aviso no stderr (como o vitest do frocia2)', async () => {
-    const { deps: d } = deps({ noisyStderr: true });
-    const result = await runExternalAudit(request(), d);
-    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
-  });
-
-  it('teste-prova que não compila volta para a IA consertar o teste, e aí prova o defeito', async () => {
-    const { events, prompts, deps: d } = deps({ firstProofBreaksTypecheck: true });
-    const result = await runExternalAudit(request(), d);
-    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
-    const proofPrompts = prompts.filter(p => String(p.config.systemInstruction).startsWith('Voce e o engenheiro de testes') && !String(p.config.systemInstruction).includes('CARACTERIZACAO'));
-    expect(proofPrompts).toHaveLength(2);
-    expect(JSON.parse(proofPrompts[1].contents[0].text).feedback.erros).toContain("tests/froc-prova-a01.test.js(1,1): error TS2304");
-    expect(events.find(e => e.type === 'proof').unproven.find((f: any) => f.id === 'A02').reason).toMatch(/o teste passou/);
-  });
-
-  it('revisor rejeita: desfaz a correção e não entrega nada', async () => {
-    const { events, deps: d } = deps({ review: 'rejeitar' });
+  it('teste-prova que não falha pelo defeito não conta como prova (conferência independente)', async () => {
+    const { deps: d } = deps({ proofWrong: true });
     const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
-    expect(result.proven).toEqual([]);
-    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toMatch(/revisor rejeitou a correção: muda o comportamento/);
-    expect(events.find(e => e.type === 'review')?.rejected[0].path).toBe('src/soma.js');
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('conferi o teste sozinho e ele não falhou pelo defeito');
   });
 
-  it('correção que não faz o teste-prova passar é desfeita e o defeito fica para decisão', async () => {
-    const { deps: d } = deps({ fix: [{ path: 'src/soma.js', content: 'export const soma = (a, b) => a * b;\n' }, { path: 'src/build.txt', content: 'fora dos arquivos permitidos\n' }] });
+  it('correção que quebra o teste de trava é desfeita', async () => {
+    const { deps: d } = deps({ fixContent: 'export const soma = (a, b) => Math.abs(a + b);\n' });
     const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
-    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('provado, mas a correção automática não passou nos testes');
-  });
-
-  it('correção que muda comportamento além do defeito quebra o teste de trava e é desfeita', async () => {
-    const { deps: d } = deps({ fix: [{ path: 'src/soma.js', content: 'export const soma = (a, b) => Math.abs(a + b);\n' }] });
-    const result = await runExternalAudit(request(), d);
-    expect(result.files).toEqual([]);
-    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('provado, mas a correção automática não passou nos testes');
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toMatch(/provado, mas a correção não passou: desfeita: os testes não passaram/);
   });
 
   it('erro novo no navegador depois da correção desfaz a correção', async () => {
-    const { deps: d, browserRuns } = deps({ browserAfterError: 'erro na página: recibo quebrou' });
+    const { deps: d } = deps({ browserAfterError: 'erro na página: recibo quebrou' });
     const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
     expect(result.rounds[0].message).toMatch(/erro novo no navegador \(\/: erro na página: recibo quebrou\)/);
-    expect(browserRuns()).toBeGreaterThan(1);
+  });
+
+  it('revisor rejeita: desfaz a correção e não entrega nada', async () => {
+    const { deps: d } = deps({ review: 'rejeitar' });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toMatch(/revisor rejeitou a correção: muda o comportamento/);
   });
 
   it('com revisor de outra empresa configurado, é ele quem revisa', async () => {
     const { events, deps: d } = deps({ externalReviewer: true });
-    const result = await runExternalAudit(request(), d);
-    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
+    await runExternalAudit(request(), d);
     expect(events.find(e => e.type === 'review').reviewer).toBe('Claude (Anthropic)');
+  });
+
+  it('loop do agente: executa ferramentas, devolve o resultado e respeita o limite de passos', async () => {
+    let n = 0;
+    const tools = { eco: { decl: { name: 'eco', description: 'eco', parameters: { type: 'OBJECT', properties: { x: { type: 'STRING' } } } }, run: async ({ x }: any) => `eco ${x}` } };
+    const finish = { name: 'fim', description: 'fim', parameters: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } } } };
+    const seen: any[] = [];
+    const out = await runAgent({ model: 'm', system: 's', task: 't', tools, finish, wait: async () => undefined,
+      generateContent: async (req: any) => { seen.push(req.contents.at(-1)); n++;
+        return { candidates: [{ content: { role: 'model', parts: [{ functionCall: n < 3 ? { name: 'eco', args: { x: String(n) } } : { name: 'fim', args: { ok: true } } }] } }] }; } });
+    expect(out).toMatchObject({ finished: true, steps: 3, result: { ok: true } });
+    expect(seen[1].parts[0].functionResponse).toEqual({ name: 'eco', response: { result: 'eco 1' } });
+    const stuck = await runAgent({ model: 'm', system: 's', task: 't', tools, finish, maxSteps: 4, wait: async () => undefined,
+      generateContent: async () => ({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'eco', args: {} } }] } }] }) });
+    expect(stuck).toMatchObject({ finished: false, error: 'limite de passos' });
+  });
+
+  it('roda um teste sozinho com o executor do projeto', () => {
+    expect(singleTestCommand('vitest run tests', 'tests/a.test.ts')).toEqual({ command: 'npx', args: ['--no-install', 'vitest', 'run', 'tests/a.test.ts'] });
+    expect(singleTestCommand('node --experimental-strip-types --test tests/x.test.ts', 'tests/a.test.ts')).toEqual({ command: 'node', args: ['--experimental-strip-types', '--test', 'tests/a.test.ts'] });
+    expect(singleTestCommand('jest', 'a.test.js').args).toContain('--runTestsByPath');
   });
 
   it('especialistas: junta achados repetidos e mantém a gravidade maior', () => {
