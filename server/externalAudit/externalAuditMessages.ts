@@ -54,9 +54,17 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
         ? `🔒 **Travei o comportamento atual** dos arquivos que vão mudar com ${tests.length} teste(s) que passam agora (${tests.map(t => `\`${t}\``).join(', ')}). A correção só fica se eles continuarem passando: assim só o defeito muda.${event.dropped ? ` (${event.dropped} teste(s) de trava descartado(s) por não descreverem o código atual.)` : ''}`
         : '🔒 Não consegui travar o comportamento atual com testes; a correção vai depender da prova, das verificações e do revisor.';
     }
+    case 'investigate_start': {
+      const list = (event.findings || []) as AuditFindingSummary[];
+      return `🕵️ **Antes de acreditar em qualquer achado, vou investigar cada um no código** — abrir os arquivos, procurar quem usa, ver se roda no site de verdade. Investigando: ${list.map(f => f.id).join(', ')}.`;
+    }
+    case 'investigation': {
+      const icon = { real: '✅ defeito real e usado pelo site', falso: '❌ falso: não é defeito', dono: '🛑 é decisão do projeto, não defeito', morto: '💤 código que o site não usa', inconclusivo: '❔ investigação inconclusiva' } as Record<string, string>;
+      return `🕵️ **${event.id} ${event.title}** — ${icon[event.verdict] || event.verdict}${event.steps ? ` (${event.steps} passo(s) de investigação)` : ''}.\n${String(event.evidence || '').slice(0, 400)}`;
+    }
     case 'proof_start': {
       const list = (event.findings || []) as AuditFindingSummary[];
-      return `🧪 **Antes de mexer no código, vou provar cada defeito com um teste** (o teste tem que falhar agora e passar depois da correção). Se não der para provar, eu não mexo: deixo para a sua decisão.\nTestando: ${list.map(f => `${f.id} ${f.title}`).join('; ')}.`;
+      return `🧪 **Provando ${list.map(f => `${f.id} ${f.title}`).join('; ')}:** escrevo um teste, rodo, leio a saída e ajusto até ele falhar pelo motivo certo. Sem prova, não mexo.`;
     }
     case 'proof': {
       const proven = (event.proven || []) as AuditFindingSummary[];

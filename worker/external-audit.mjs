@@ -13,10 +13,11 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { run } from './sandbox-process.mjs';
 import {
-  askJson, FILES_SCHEMA, REVIEW_SCHEMA, FILES_FORMAT_TEXT, REVIEW_FORMAT_TEXT, LOCK_INSTRUCTION, PROOF_INSTRUCTION, FIX_INSTRUCTION, REVIEW_INSTRUCTION, OWNER_RULES,
+  askJson, FILES_SCHEMA, REVIEW_SCHEMA, FILES_FORMAT_TEXT, REVIEW_FORMAT_TEXT, LOCK_INSTRUCTION, FIX_INSTRUCTION, REVIEW_INSTRUCTION, OWNER_RULES,
   ruleFileCandidates, testConvention, addTestsToScript, failingFindingIds,
 } from './external-audit-quality.mjs';
 import { browserCheck as realBrowserCheck, newBrowserErrors } from './external-audit-browser.mjs';
+import { buildTools, runAgent, singleTestCommand, INVESTIGATE_FINISH, INVESTIGATE_SYSTEM, PROVE_FINISH, PROVE_SYSTEM, FIX_FINISH, FIX_SYSTEM } from './external-audit-agent.mjs';
 import { patchThinkingConfig } from './generation-contract.mjs';
 
 export const AUDIT_LIMITS = Object.freeze({
@@ -817,124 +818,116 @@ export async function runExternalAudit(request, deps) {
     if (actionable.length && !(verified && testCheck && testsGreen)) {
       for (const f of actionable) undecided.push({ ...pick(f), reason: 'o projeto não tem testes passando para provar o defeito antes de mexer' });
     } else if (actionable.length) {
-      emit({ type: 'proof_start', findings: actionable.map(pick) });
-      const testPaths = Object.fromEntries(actionable.map(f => [f.id, convention.pathFor(f.id)]));
-      const proofReason = new Map(actionable.map(f => [f.id, 'a IA não conseguiu escrever um teste para ele']));
-      let provedIds = []; let feedback = null;
-      for (let attempt = 1; attempt <= 2 && !provedIds.length; attempt++) {
-        let answer = null;
-        try {
-          answer = await ask({ label: 'proof', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: PROOF_INSTRUCTION, input: {
-            rules, findings: actionable, testPaths, testScript: { folder: convention.dir, extension: convention.ext, listedInScript: convention.explicitList }, exampleTests: await sourcesOf(convention.examples),
-            sourceFiles: await sourcesOf([...new Set(actionable.map(f => f.file))]), feedback } });
-        } catch (error) {
-          notes.push(`Não consegui gerar os testes-prova (${String(error.message).slice(0, 160)}).`);
-          break;
+      // Agente com ferramentas: investiga, prova rodando o teste, trava o comportamento e corrige rodando.
+      const testScript = (() => { try { return JSON.parse(pkgOriginal || '{}')?.scripts?.test || ''; } catch { return ''; } })();
+      const readText = p => readProjectText(root, p, 1_000_000);
+      const toolsFor = writable => buildTools({ root, files, readText, writeFile: writeTracked, runner, testScript, writable, cleanup });
+      const agent = options => runAgent({ generateContent: deps.generateContent, model, wait: deps.wait, ...options,
+        onStep: step => deps.onDiagnostic?.({ event: 'agent_step', ...step }) });
+      const typecheckCheck = plan.checks.find(c => c.id === 'typecheck');
+      const runSingle = async file => {
+        const { command, args } = singleTestCommand(testScript, file);
+        try { return await runner(command, args, root, 6 * 60_000, {}, true); } finally { await cleanup(); }
+      };
+
+      // 1) Investigar: o achado e real? o codigo e usado pelo site? e decisao do dono?
+      emit({ type: 'investigate_start', findings: actionable.map(pick) });
+      const confirmed = []; const investigation = new Map();
+      for (const f of actionable) {
+        const { tools } = toolsFor({});
+        const out = await agent({ system: INVESTIGATE_SYSTEM, finish: INVESTIGATE_FINISH, tools, maxSteps: 14,
+          task: JSON.stringify({ achado: f, regras: rules, dica: 'Comece lendo o arquivo do achado e procurando (search) quem usa o simbolo.' }) });
+        const r = out.result || {};
+        let verdict; let reason;
+        if (!out.finished) { verdict = 'inconclusivo'; reason = `a investigação não terminou (${out.error})`; }
+        else if (!r.real) { verdict = 'falso'; reason = `investigado: não é defeito — ${String(r.evidencia || '').slice(0, 300)}`; }
+        else if (r.decisao_do_dono) { verdict = 'dono'; reason = `investigado: é decisão do projeto, não defeito — ${String(r.evidencia || '').slice(0, 300)}`; }
+        else if (!r.afeta_o_site) { verdict = 'morto'; reason = `investigado: o código não é usado pelo site (só testes ou código parado) — ${String(r.evidencia || '').slice(0, 300)}`; }
+        else { verdict = 'real'; confirmed.push(f); investigation.set(f.id, r); }
+        if (verdict !== 'real') undecided.push({ ...pick(f), reason });
+        emit({ type: 'investigation', id: f.id, title: f.title, file: f.file, verdict, evidence: String(r.evidencia || reason || '').slice(0, 400), steps: out.steps });
+      }
+
+      // 2) Para cada defeito confirmado: provar rodando -> travar -> corrigir rodando -> verificar tudo.
+      for (const f of confirmed) {
+        const testPath = convention.pathFor(f.id);
+        if (known.has(testPath)) { undecided.push({ ...pick(f), reason: 'já existe um arquivo com o nome do teste-prova' }); continue; }
+        emit({ type: 'proof_start', findings: [pick(f)] });
+        const proveTools = toolsFor({ tests: [testPath] });
+        if (typecheckCheck) {
+          proveTools.tools.run_typecheck = {
+            decl: { name: 'run_typecheck', description: 'Roda a checagem de tipos do projeto e devolve so os erros do seu teste.', parameters: { type: 'OBJECT', properties: {} } },
+            run: async () => {
+              const r = await runCheck(runner, root, typecheckCheck, 18 * 60_000).finally(() => cleanup());
+              const mine = (r.scan || r.output).split('\n').filter(l => l.includes(testPath)).slice(0, 40).join('\n');
+              return r.passed ? 'Checagem de tipos passou.' : mine ? `Erros no seu teste:\n${mine}` : 'A checagem de tipos falhou, mas não por causa do seu teste.';
+            },
+          };
         }
-        for (const f of answer?.files || []) {
-          const id = String(f?.findingId || '').toUpperCase();
-          if (testPaths[id] && safeProjectPath(f.path) === testPaths[id] && typeof f.content === 'string' && !known.has(testPaths[id])) {
-            await writeTracked(testPaths[id], f.content);
-            proofFiles.set(id, testPaths[id]);
-            proofReason.set(id, 'o teste passou: o defeito não apareceu (pode não ser defeito)');
-          }
+        const proof = await agent({ system: PROVE_SYSTEM, finish: PROVE_FINISH, tools: proveTools.tools, maxSteps: 22,
+          task: JSON.stringify({ achado: f, investigacao: investigation.get(f.id), caminhoDoTeste: testPath, exemplosDeTeste: convention.examples, regras: rules,
+            lembrete: typecheckCheck ? 'Depois de gravar, rode run_test e tambem run_typecheck: o teste precisa compilar.' : 'Depois de gravar, rode run_test.' }) });
+        let proved = false; let why = proof.finished ? String(proof.result?.motivo || '') : `a tentativa de prova não terminou (${proof.error})`;
+        if (proveTools.written.has(testPath) && proof.result?.reproduzido) {
+          // Conferencia independente: o teste sozinho tem que falhar, e pelo id do achado.
+          proofFiles.set(f.id, testPath); await syncScript();
+          const alone = await runSingle(testPath);
+          const out = `${alone.stdout || ''}\n${alone.stderr || ''}`;
+          proved = alone.exitCode !== 0 && (failingFindingIds(out, [f.id]).length > 0 || /\b(?:fail|falh|assert|expected)/i.test(out));
+          if (!proved) why = 'conferi o teste sozinho e ele não falhou pelo defeito';
+        } else if (proveTools.written.has(testPath)) {
+          why = `o teste rodou mas não mostrou o defeito: ${why}`;
+        } else if (proof.finished) {
+          why = `não deu para provar com teste: ${why}`;
         }
-        await syncScript();
-        if (!proofFiles.size) break;
-        const withProofs = await recheck(false);
-        const testRun = withProofs.find(r => r.id === 'test');
-        const brokeOthers = withProofs.filter(r => r.id !== 'test' && !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
-        if (brokeOthers.length) {
-          // Teste-prova que nem compila (typecheck/lint) nao prova nada: devolve o erro para a IA consertar o teste.
-          const files = [...proofFiles.values()];
-          const lines = brokeOthers.flatMap(r => r.output.split('\n').filter(l => files.some(p => l.includes(p)))).slice(0, 60);
-          feedback = { motivo: `os testes-prova quebraram ${brokeOthers.map(r => r.id).join(', ')}; corrija os TESTES (nao o codigo do projeto)`, erros: lines.join('\n').slice(0, 6000) || brokeOthers.map(r => r.output.slice(-3000)).join('\n') };
-          for (const id of proofFiles.keys()) proofReason.set(id, `o teste-prova não passou no ${brokeOthers.map(r => r.id).join('/')} do projeto`);
-          for (const p of [...proofFiles.values()]) await restore(p);
-          proofFiles.clear();
-          await syncScript();
+        if (!proved) {
+          if (proofFiles.has(f.id)) proofFiles.delete(f.id);
+          await restore(testPath); await syncScript();
+          undecided.push({ ...pick(f), reason: why.slice(0, 300) });
+          emit({ type: 'proof', proven: [], unproven: [{ ...pick(f), reason: why.slice(0, 300) }], tests: [] });
           continue;
         }
-        if (testRun && !testRun.passed) {
-          provedIds = failingFindingIds(testRun.scan || testRun.output, [...proofFiles.keys()]);
-          if (!provedIds.length && proofFiles.size === 1) provedIds = [...proofFiles.keys()];
-        }
-        break;
-      }
-      for (const [id, p] of [...proofFiles]) if (!provedIds.includes(id)) { await restore(p); proofFiles.delete(id); }
-      await syncScript();
-      for (const f of actionable) {
-        if (provedIds.includes(f.id)) proven.push(f);
-        else undecided.push({ ...pick(f), reason: proofReason.get(f.id) });
-      }
-      emit({ type: 'proof', proven: proven.map(pick), unproven: actionable.filter(f => !provedIds.includes(f.id)).map(f => ({ ...pick(f), reason: proofReason.get(f.id) })), tests: [...proofFiles.values()] });
+        emit({ type: 'proof', proven: [pick(f)], unproven: [], tests: [testPath] });
 
-      // Trava o comportamento atual dos arquivos que vao mudar: esses testes passam agora e
-      // precisam continuar passando depois da correcao (so o defeito provado pode mudar).
-      if (proven.length) {
-        const lockPaths = Object.fromEntries(proven.map(f => [f.id, convention.pathFor(`trava-${f.id}`)]));
-        let lockAnswer = null;
-        try {
-          lockAnswer = await ask({ label: 'lock', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: LOCK_INSTRUCTION, input: {
-            rules, provenFindings: proven, lockPaths, testScript: { folder: convention.dir, extension: convention.ext },
-            exampleTests: await sourcesOf(convention.examples), sourceFiles: await sourcesOf([...new Set(proven.map(f => f.file))]) } });
-        } catch (error) {
-          notes.push(`Não consegui gerar os testes que travam o comportamento atual (${String(error.message).slice(0, 160)}).`);
-        }
-        for (const f of lockAnswer?.files || []) {
-          const id = String(f?.findingId || '').toUpperCase().replace(/^TRAVA-/, '');
-          if (lockPaths[id] && safeProjectPath(f.path) === lockPaths[id] && typeof f.content === 'string' && !known.has(lockPaths[id])) {
-            await writeTracked(lockPaths[id], f.content);
-            lockFiles.set(id, lockPaths[id]);
+        // Trava o comportamento atual do arquivo antes de mexer.
+        const lockPath = convention.pathFor(`trava-${f.id}`);
+        if (!known.has(lockPath)) {
+          const lockTools = toolsFor({ tests: [lockPath] });
+          const lock = await agent({ system: `${LOCK_INSTRUCTION} Use write_test e run_test: o teste de trava precisa PASSAR agora.`, finish: { name: 'concluir_trava', description: 'Fim da trava.', parameters: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } }, required: ['ok'] } },
+            tools: lockTools.tools, maxSteps: 14, task: JSON.stringify({ achado: f, caminhoDoTeste: lockPath, regras: rules }) });
+          if (lockTools.written.has(lockPath)) {
+            const alone = await runSingle(lockPath);
+            if (alone.exitCode === 0 && lock.result?.ok !== false) { lockFiles.set(f.id, lockPath); await syncScript(); }
+            else await restore(lockPath);
           }
         }
-        await syncScript();
-        let dropped = 0;
-        if (lockFiles.size) {
-          const run = await recheck(false);
-          const brokeOthers = run.filter(r => r.id !== 'test' && !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
-          const lockIds = [...lockFiles.keys()].map(id => `TRAVA-${id}`);
-          const failing = brokeOthers.length ? lockIds : failingFindingIds(run.find(r => r.id === 'test')?.scan || run.find(r => r.id === 'test')?.output || '', lockIds);
-          for (const id of [...lockFiles.keys()]) {
-            if (failing.includes(`TRAVA-${id}`)) { await restore(lockFiles.get(id)); lockFiles.delete(id); dropped++; }
-          }
-          await syncScript();
-        }
-        emit({ type: 'lock', tests: [...lockFiles.values()], dropped });
-      }
+        emit({ type: 'lock', tests: lockFiles.has(f.id) ? [lockFiles.get(f.id)] : [], dropped: 0 });
 
-      // Corrige so o que foi provado, ate os testes-prova passarem sem quebrar nada.
-      if (proven.length) {
-        const allowedList = [...new Set(proven.map(f => f.file))];
-        let feedback = null; let fixed = false;
-        for (let attempt = 1; attempt <= 2 && !fixed; attempt++) {
-          let fix;
-          try {
-            fix = await ask({ label: 'fix', schema: FILES_SCHEMA, format: FILES_FORMAT_TEXT, instruction: FIX_INSTRUCTION, input: {
-              rules, provenFindings: proven, allowedPaths: allowedList, proofTests: await sourcesOf([...proofFiles.values()]), lockTests: await sourcesOf([...lockFiles.values()]), feedback,
-              files: await sourcesOf(allowedList), context: context.filter(c => !allowedList.includes(c.path)).slice(0, 15) } });
-          } catch (error) { rounds.push({ round: rounds.length + 1, accepted: false, files: [], message: `a IA não devolveu correção (${String(error.message).slice(0, 120)})` }); emit({ type: 'round', ...rounds.at(-1) }); break; }
-          const edits = (fix?.files || []).filter(f => typeof f?.content === 'string' && allowedList.includes(safeProjectPath(f.path)));
-          if (!edits.length) { rounds.push({ round: rounds.length + 1, accepted: false, files: [], message: fix?.summary || 'sem correção proposta' }); emit({ type: 'round', ...rounds.at(-1) }); break; }
-          const touched = [];
-          for (const f of edits) { const p = safeProjectPath(f.path); await writeTracked(p, f.content); touched.push(p); }
-          const merged = await recheck(false);
+        // Corrige rodando os testes, e depois verifica TUDO (todas as verificacoes, navegador).
+        const fixTools = toolsFor({ sources: [f.file] });
+        const fix = await agent({ system: FIX_SYSTEM, finish: FIX_FINISH, tools: fixTools.tools, maxSteps: 26,
+          task: JSON.stringify({ achadoProvado: f, investigacao: investigation.get(f.id), arquivo: f.file, testeProva: testPath, testeTrava: lockFiles.get(f.id) || null, regras: rules }) });
+        const changedSource = changed.has(f.file) && (await readProjectText(root, f.file, 2_000_000)) !== changed.get(f.file);
+        let accepted = false; let message = fix.finished ? String(fix.result?.resumo || 'correção') : `a correção não terminou (${fix.error})`;
+        let merged = current;
+        if (changedSource) {
+          merged = await recheck(false);
           const testOk = merged.find(r => r.id === 'test')?.passed;
           const browserNew = testOk && !regressed(merged).length ? await browserRegression(merged) : [];
-          if (testOk && !regressed(merged).length && !browserNew.length) {
-            current = merged; fixed = true;
-            rounds.push({ round: rounds.length + 1, accepted: true, files: touched, message: `${fix.summary || 'corrige os defeitos provados'} — os testes-prova agora passam`, checks: merged.map(r => checkSummary(r, 6)) });
-          } else {
-            for (const p of touched) await restore(p);
-            feedback = browserNew.length ? [{ id: 'navegador', output: browserNew.map(e => `${e.path}: ${e.error}`).join('\n') }] : merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, output: r.output.slice(-3000) }));
-            rounds.push({ round: rounds.length + 1, accepted: false, files: touched, message: browserNew.length ? `descartada: erro novo no navegador (${browserNew[0].path}: ${browserNew[0].error})` : testOk ? `descartada porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}` : 'descartada: os testes-prova continuaram falhando', checks: merged.map(r => checkSummary(r, 6)) });
-          }
-          emit({ type: 'round', ...rounds.at(-1) });
-        }
-        if (!fixed) {
-          for (const f of proven.splice(0)) { undecided.push({ ...pick(f), reason: 'provado, mas a correção automática não passou nos testes' }); const p = proofFiles.get(f.id); if (p) { await restore(p); proofFiles.delete(f.id); } const l = lockFiles.get(f.id); if (l) { await restore(l); lockFiles.delete(f.id); } }
+          accepted = Boolean(testOk && !regressed(merged).length && !browserNew.length);
+          if (!accepted) message = browserNew.length ? `desfeita: erro novo no navegador (${browserNew[0].path}: ${browserNew[0].error})`
+            : !testOk ? 'desfeita: os testes não passaram todos depois da correção' : `desfeita porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}`;
+        } else if (fix.finished) message = 'o agente não alterou o arquivo';
+        if (accepted) {
+          current = merged; proven.push(f);
+        } else {
+          await restore(f.file);
+          for (const map of [proofFiles, lockFiles]) { const t = map.get(f.id); if (t) { await restore(t); map.delete(f.id); } }
           await syncScript();
+          undecided.push({ ...pick(f), reason: `provado, mas a correção não passou: ${message}`.slice(0, 300) });
         }
+        rounds.push({ round: rounds.length + 1, accepted, files: changedSource ? [f.file] : [], message: `${f.id}: ${message}`, checks: changedSource ? merged.map(r => checkSummary(r, 6)) : [] });
+        emit({ type: 'round', ...rounds.at(-1) });
       }
     }
 
