@@ -64,6 +64,10 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  // onClose chega como função nova a cada render do Header: guardada em ref para o efeito
+  // rodar só ao abrir/fechar (senão o foco pularia para o botão fechar a cada render).
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -75,7 +79,7 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
         return;
       }
 
@@ -109,7 +113,7 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
       previouslyFocused?.focus();
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
