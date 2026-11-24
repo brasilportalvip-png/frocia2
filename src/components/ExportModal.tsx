@@ -34,9 +34,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ site, isOpen, onClose 
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center overflow-y-auto p-4">
-      <div className="w-full max-w-lg glass-panel rounded-[32px] p-6 shadow-2xl space-y-6 relative border border-white/20 text-white">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-modal-title"
+        className="w-full max-w-lg glass-panel rounded-[32px] p-6 shadow-2xl space-y-6 relative border border-white/20 text-white"
+      >
         <button
           onClick={onClose}
+          aria-label="Fechar exportação"
           className="absolute top-5 right-5 text-white/60 hover:text-white p-2 rounded-full glass-button transition-colors"
         >
           <X className="w-5 h-5" />
@@ -46,7 +52,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ site, isOpen, onClose 
           <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-purple-500 to-pink-500 text-white flex items-center justify-center text-xl mb-3 shadow-lg shadow-purple-500/30">
             <Download className="w-6 h-6" />
           </div>
-          <h3 className="text-xl font-extrabold text-white">Exportar Projeto de froc.ia</h3>
+          <h3 id="export-modal-title" className="text-xl font-extrabold text-white">Exportar Projeto de froc.ia</h3>
           <p className="text-xs text-white/60">
             Baixe o arquivo HTML5 pronto para publicar em qualquer hospedagem (Vercel, Netlify, GitHub Pages, Hostinger).
           </p>
@@ -99,4 +105,3 @@ export const ExportModal: React.FC<ExportModalProps> = ({ site, isOpen, onClose 
     </div>
   );
 };
-
