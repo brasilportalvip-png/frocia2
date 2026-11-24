@@ -11,7 +11,7 @@ concurrency:
 jobs:
   audit-projects:
     runs-on: ubuntu-22.04
-    timeout-minutes: 85
+    timeout-minutes: 255
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +74,7 @@ jobs:
           bash scripts/verify-worker-egress.sh frocia-audit-worker
       - name: Executar auditorias e abrir os Pull Requests
         if: steps.queue.outputs.has_jobs == 'true'
-        timeout-minutes: 75
+        timeout-minutes: 225
         env:
           NODE_ENV: test
           FIREBASE_SERVICE_ACCOUNT_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KEY }}

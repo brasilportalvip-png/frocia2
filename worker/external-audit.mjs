@@ -32,7 +32,7 @@ export const AUDIT_LIMITS = Object.freeze({
   filesPerRound: 25,
   outputTail: 6000,
   resultFilesBytes: 4 * 1024 * 1024,
-  jobMs: 60 * 60_000,
+  jobMs: 180 * 60_000,
 });
 
 const SKIP_DIR = /(?:^|\/)(?:node_modules|\.git|dist|build|out|coverage|\.next|\.nuxt|\.vercel|\.turbo|\.cache|\.npm|vendor)(?:\/|$)/;
@@ -345,14 +345,14 @@ async function runChecksInOrder(runner, cwd, plan, withInstall) {
   const results = [];
   if (!plan.install) return results;
   if (withInstall) {
-    const install = await runCheck(runner, cwd, plan.install, 8 * 60_000);
+    const install = await runCheck(runner, cwd, plan.install, 20 * 60_000);
     results.push(install);
     if (!install.passed) {
       for (const check of plan.checks) results.push({ id: check.id, command: check.display, exitCode: null, passed: false, skipped: true, output: 'Não executado: a instalação falhou.' });
       return results;
     }
   }
-  for (const check of plan.checks) results.push(await runCheck(runner, cwd, check, 6 * 60_000));
+  for (const check of plan.checks) results.push(await runCheck(runner, cwd, check, 18 * 60_000));
   return results;
 }
 
@@ -1015,7 +1015,7 @@ export function registerExternalAudit(app, authenticate, sendSigned, deps) {
     const job = { created: Date.now(), running: true, events: [], result: { status: 'running', nonce: request.nonce, auditId: request.auditId } };
     jobs.set(key, job);
     const timer = setTimeout(() => {
-      if (job.running) job.result = { status: 'failed', nonce: request.nonce, auditId: request.auditId, message: 'A auditoria passou do tempo máximo (60 minutos).' };
+      if (job.running) job.result = { status: 'failed', nonce: request.nonce, auditId: request.auditId, message: 'A auditoria passou do tempo máximo (3 horas).' };
     }, AUDIT_LIMITS.jobMs);
     runExternalAudit(request, {
       ...deps,
