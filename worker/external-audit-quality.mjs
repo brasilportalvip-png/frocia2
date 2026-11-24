@@ -90,8 +90,16 @@ export async function askJson({ generateContent, model, nextModel = async m => m
 export function testConvention(files, testScript = '') {
   const tests = files.map(f => f.path).filter(p => /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p) && /\.[cm]?[jt]sx?$/.test(p));
   const listed = String(testScript).match(/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?/g) || [];
-  const named = tests.filter(p => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p));
-  const sample = named.find(p => !/x$/.test(p)) || named[0] || listed[0] || 'tests/exemplo.test.ts';
+  // Testes de navegador (Playwright/Cypress) rodam com outro executor: nunca servem de modelo nem de pasta.
+  const browserDir = /(?:^|\/)(?:e2e|playwright|cypress)\//;
+  const allNamed = tests.filter(p => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p));
+  const unitNamed = allNamed.filter(p => !browserDir.test(p));
+  // Pastas que o proprio script "test" roda (ex.: "vitest run tests" -> tests/): o teste novo vai para la.
+  const scriptDirs = String(testScript).split(/\s+/).filter(t => t && !t.startsWith('-') && !/\.(?:test|spec)\./.test(t))
+    .map(t => t.replace(/^\.\//, '').replace(/\/+$/, '')).filter(t => t && unitNamed.some(p => p.startsWith(`${t}/`)));
+  const inScript = unitNamed.filter(p => scriptDirs.some(d => p.startsWith(`${d}/`)));
+  const named = [...inScript, ...unitNamed.filter(p => !inScript.includes(p))];
+  const sample = named.find(p => !/x$/.test(p)) || named[0] || listed.find(p => !browserDir.test(p)) || 'tests/exemplo.test.ts';
   const dir = sample.includes('/') ? sample.slice(0, sample.lastIndexOf('/')) : '';
   const ext = sample.match(/\.(?:test|spec)\.[cm]?[jt]sx?$/)[0];
   // Testes de componente (JSX) do proprio projeto: servem de modelo e definem a extensao .tsx/.jsx.
