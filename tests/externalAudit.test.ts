@@ -401,6 +401,15 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     expect(conv.examplesFor('src/components/ExportModal.tsx')[0]).toBe('tests/b.test.tsx');
   });
 
+  it('teste-prova vai para a pasta que o "npm test" roda, nunca para a pasta do Playwright (e2e)', () => {
+    const files = [{ path: 'e2e/deployed.spec.ts' }, { path: 'e2e/login.spec.ts' }, { path: 'tests/a.test.ts' }, { path: 'tests/b.test.tsx' }];
+    const conv = testConvention(files, 'vitest run tests');
+    expect(conv.pathFor('A04', 'src/components/ModelSelectorModal.tsx')).toBe('tests/froc-prova-a04.test.tsx');
+    expect(conv.pathFor('A11', 'server/lib/firebaseAdmin.ts')).toBe('tests/froc-prova-a11.test.ts');
+    expect(conv.examplesFor('src/x.tsx')).not.toContain('e2e/deployed.spec.ts');
+    expect(conv.examples.some((p: string) => p.startsWith('e2e/'))).toBe(false);
+  });
+
   it('correção que quebra o teste de trava é desfeita', async () => {
     const { deps: d } = deps({ fixContent: 'export const soma = (a, b) => Math.abs(a + b);\n' });
     const result = await runExternalAudit(request(), d);
