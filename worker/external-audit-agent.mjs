@@ -13,6 +13,7 @@ export function singleTestCommand(testScript, file) {
   if (/\bvitest\b/.test(script)) return { command: 'npx', args: ['--no-install', 'vitest', 'run', file] };
   if (/\bjest\b/.test(script)) return { command: 'npx', args: ['--no-install', 'jest', '--runTestsByPath', file] };
   if (/\bmocha\b/.test(script)) return { command: 'npx', args: ['--no-install', 'mocha', file] };
+  if (/\btsx\b[^&|;]*--test\b/.test(script)) return { command: 'npx', args: ['--no-install', 'tsx', '--test', file] };
   if (/\bnode\b[^&|;]*--test\b/.test(script)) {
     const flags = (script.match(/\bnode\b([^&|;]*)/)?.[1] || '').split(/\s+/).filter(t => /^--(?!test\b)[\w-]+(?:=\S+)?$/.test(t));
     return { command: 'node', args: [...flags, '--test', file] };

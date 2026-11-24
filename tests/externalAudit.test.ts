@@ -16,6 +16,8 @@ import {
   auditErrorMessage,
   reviewChange,
   testRuns,
+  inferTestCommand,
+  addTestScript,
   callersOf,
 } from '../worker/external-audit.mjs';
 import { addTestsToScript, failingFindingIds, testConvention } from '../worker/external-audit-quality.mjs';
@@ -366,6 +368,21 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     expect(result.files).toEqual([]);
     expect(events.filter(e => e.type === 'investigation')).toEqual([]);
     expect(result.undecided.map((f: any) => f.reason)).toEqual(['não deu tempo de investigar nesta auditoria; fica para a próxima', 'não deu tempo de investigar nesta auditoria; fica para a próxima']);
+  });
+
+  it('projeto com testes mas sem script "test" (site gerado por IA): descobre como rodar e põe o script no PR', async () => {
+    const files = ['src/a.ts', 'tests/critical-flows.test.ts', 'tests/firestore.rules.test.ts', 'e2e/x.spec.ts'].map(path => ({ path }));
+    const pkg = '{\n  "name": "x",\n  "scripts": {\n    "dev": "tsx server.ts",\n    "lint": "tsc --noEmit"\n  },\n  "devDependencies": { "tsx": "^4", "typescript": "^5" }\n}\n';
+    const plan = planChecks(files, pkg);
+    const test = plan.checks.find((c: any) => c.id === 'test');
+    expect(test).toMatchObject({ command: 'npx', args: ['--no-install', 'tsx', '--test', 'tests/**/*.test.ts'], inferred: true });
+    expect(singleTestCommand(test.script, 'tests/froc-prova-a01.test.ts')).toEqual({ command: 'npx', args: ['--no-install', 'tsx', '--test', 'tests/froc-prova-a01.test.ts'] });
+    expect(addTestScript(pkg, test.script)).toBe('{\n  "name": "x",\n  "scripts": {\n    "test": "tsx --test \\"tests/**/*.test.ts\\"",\n    "dev": "tsx server.ts",\n    "lint": "tsc --noEmit"\n  },\n  "devDependencies": { "tsx": "^4", "typescript": "^5" }\n}\n');
+    expect(JSON.parse(addTestScript(pkg, test.script)!).scripts.test).toBe('tsx --test "tests/**/*.test.ts"');
+    expect(addTestScript('{"scripts":{"test":"vitest"}}', 'x')).toBeNull();
+    expect(inferTestCommand([{ path: 'src/a.ts' }], {})).toBeNull();
+    expect(inferTestCommand([{ path: 'tests/a.test.ts' }], { vitest: '^3' })?.script).toBe('vitest run');
+    expect(inferTestCommand([{ path: 'test/a.test.mjs' }], {})).toMatchObject({ command: 'node', args: ['--test', 'test/**/*.test.mjs'] });
   });
 
   it('teste-prova fora do que o "npm test" roda não conta (ex.: gravado em e2e/)', () => {
