@@ -237,7 +237,7 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     { severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma subtrai', evidence: 'a - b', recommendation: 'usar a + b' },
     { severity: 'alta', category: 'seguranca', file: 'src/recibo.js', line: 2, title: 'Recibo inseguro', evidence: 'window.open', recommendation: 'trocar' },
   ];
-  type Opts = { fixContent?: string; review?: 'aprovar' | 'rejeitar'; browserAfterError?: string; externalReviewer?: boolean; proofWrong?: boolean };
+  type Opts = { fixContent?: string; review?: 'aprovar' | 'rejeitar'; browserAfterError?: string; externalReviewer?: boolean; proofWrong?: boolean; proofNeverFinishes?: boolean };
   function deps(options: Opts = {}) {
     const calls: any[] = []; const events: any[] = []; const prompts: any[] = []; const toolCalls: string[] = [];
     const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
@@ -278,7 +278,7 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
       }
       if (sys.includes('engenheiro de testes. Escreva UM teste')) {
         if (step === 0) return call('write_test', { path: task.caminhoDoTeste, content: options.proofWrong ? "test('A01: soma', () => expect(soma(2, 3)).toBe(-1));" : "test('A01: soma soma', () => expect(soma(2, 3)).toBe(5));" });
-        if (step === 1) return call('run_test', { path: task.caminhoDoTeste });
+        if (step === 1 || options.proofNeverFinishes) return call('run_test', { path: task.caminhoDoTeste });
         return call('concluir_prova', { reproduzido: true, motivo: 'o teste falha: -1 em vez de 5' });
       }
       if (sys.includes('CARACTERIZACAO')) {
@@ -327,6 +327,19 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
     expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('conferi o teste sozinho e ele não falhou pelo defeito');
+  });
+
+  it('agente que esgota os passos sem concluir: o teste que ele escreveu ainda é conferido pelo executor', async () => {
+    const { deps: d } = deps({ proofNeverFinishes: true });
+    const result = await runExternalAudit(request(), d);
+    expect(result.proven.map((f: any) => f.id)).toEqual(['A01']);
+  });
+
+  it('teste-prova de componente usa a extensão e os modelos de teste de componente do projeto', () => {
+    const conv = testConvention([{ path: 'tests/a.test.ts' }, { path: 'tests/b.test.tsx' }, { path: 'tests/c.test.ts' }], 'vitest run tests');
+    expect(conv.pathFor('A07', 'src/components/ExportModal.tsx')).toBe('tests/froc-prova-a07.test.tsx');
+    expect(conv.pathFor('A01', 'server/x.ts')).toBe('tests/froc-prova-a01.test.ts');
+    expect(conv.examplesFor('src/components/ExportModal.tsx')[0]).toBe('tests/b.test.tsx');
   });
 
   it('correção que quebra o teste de trava é desfeita', async () => {

@@ -90,14 +90,21 @@ export async function askJson({ generateContent, model, nextModel = async m => m
 export function testConvention(files, testScript = '') {
   const tests = files.map(f => f.path).filter(p => /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p) && /\.[cm]?[jt]sx?$/.test(p));
   const listed = String(testScript).match(/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?/g) || [];
-  const sample = tests.find(p => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p)) || listed[0] || 'tests/exemplo.test.ts';
+  const named = tests.filter(p => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p));
+  const sample = named.find(p => !/x$/.test(p)) || named[0] || listed[0] || 'tests/exemplo.test.ts';
   const dir = sample.includes('/') ? sample.slice(0, sample.lastIndexOf('/')) : '';
   const ext = sample.match(/\.(?:test|spec)\.[cm]?[jt]sx?$/)[0];
+  // Testes de componente (JSX) do proprio projeto: servem de modelo e definem a extensao .tsx/.jsx.
+  const jsxTests = named.filter(p => /\.(?:test|spec)\.[cm]?[jt]sx$/.test(p));
+  const jsxExt = jsxTests[0]?.match(/\.(?:test|spec)\.[cm]?[jt]sx$/)?.[0] || (ext.includes('ts') ? ext.replace(/ts$/, 'tsx') : ext.replace(/js$/, 'jsx'));
+  const isUi = file => /\.(?:tsx|jsx|vue|svelte)$/.test(String(file || ''));
   return {
-    dir, ext, examples: tests.slice(0, 3),
+    dir, ext, examples: named.slice(0, 3),
+    /** Modelos de teste parecidos com o arquivo do achado (componentes usam testes de componente). */
+    examplesFor: file => (isUi(file) && jsxTests.length ? [...jsxTests.slice(0, 2), ...named.filter(p => !jsxTests.includes(p)).slice(0, 1)] : named.slice(0, 3)),
     /** O script de teste lista os arquivos um a um: o teste-prova precisa entrar na lista. */
     explicitList: listed.length > 0,
-    pathFor: id => `${dir ? `${dir}/` : ''}froc-prova-${id.toLowerCase()}${ext}`,
+    pathFor: (id, file) => `${dir ? `${dir}/` : ''}froc-prova-${id.toLowerCase()}${isUi(file) ? jsxExt : ext}`,
   };
 }
 

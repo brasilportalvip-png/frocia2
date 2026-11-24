@@ -796,11 +796,12 @@ export async function runExternalAudit(request, deps) {
     }
 
     // 4b. Achados: so corrige o que um teste conseguiu PROVAR (teste falha antes, passa depois).
-    const actionable = analysis.findings.filter(f => editable(f.file) && (f.severity !== 'baixa' || f.category === 'seguranca')).slice(0, 8);
+    // Investigar e barato perto de corrigir: investiga ate 12; prova e corrige ate 6 confirmados.
+    const actionable = analysis.findings.filter(f => editable(f.file) && (f.severity !== 'baixa' || f.category === 'seguranca')).slice(0, 12);
     for (const f of analysis.findings) {
       if (actionable.includes(f)) continue;
       const reason = !f.file ? 'sem arquivo identificado' : !editable(f.file) ? 'arquivo que a auditoria não altera (configuração/CI)'
-        : f.severity === 'baixa' ? 'gravidade baixa' : 'fica para a próxima auditoria (limite de 8 defeitos por vez)';
+        : f.severity === 'baixa' ? 'gravidade baixa' : 'fica para a próxima auditoria (limite de 12 investigações por vez)';
       undecided.push({ ...pick(f), reason });
     }
     const testCheck = plan.checks.find(c => c.id === 'test');
@@ -849,8 +850,9 @@ export async function runExternalAudit(request, deps) {
       }
 
       // 2) Para cada defeito confirmado: provar rodando -> travar -> corrigir rodando -> verificar tudo.
-      for (const f of confirmed) {
-        const testPath = convention.pathFor(f.id);
+      for (const f of confirmed.slice(6)) undecided.push({ ...pick(f), reason: 'defeito real confirmado; fica para a próxima auditoria (até 6 correções por vez)' });
+      for (const f of confirmed.slice(0, 6)) {
+        const testPath = convention.pathFor(f.id, f.file);
         if (known.has(testPath)) { undecided.push({ ...pick(f), reason: 'já existe um arquivo com o nome do teste-prova' }); continue; }
         emit({ type: 'proof_start', findings: [pick(f)] });
         const proveTools = toolsFor({ tests: [testPath] });
@@ -864,17 +866,18 @@ export async function runExternalAudit(request, deps) {
             },
           };
         }
-        const proof = await agent({ system: PROVE_SYSTEM, finish: PROVE_FINISH, tools: proveTools.tools, maxSteps: 22,
-          task: JSON.stringify({ achado: f, investigacao: investigation.get(f.id), caminhoDoTeste: testPath, exemplosDeTeste: convention.examples, regras: rules,
+        const proof = await agent({ system: PROVE_SYSTEM, finish: PROVE_FINISH, tools: proveTools.tools, maxSteps: 30,
+          task: JSON.stringify({ achado: f, investigacao: investigation.get(f.id), caminhoDoTeste: testPath, exemplosDeTeste: convention.examplesFor(f.file), regras: rules,
             lembrete: typecheckCheck ? 'Depois de gravar, rode run_test e tambem run_typecheck: o teste precisa compilar.' : 'Depois de gravar, rode run_test.' }) });
         let proved = false; let why = proof.finished ? String(proof.result?.motivo || '') : `a tentativa de prova não terminou (${proof.error})`;
-        if (proveTools.written.has(testPath) && proof.result?.reproduzido) {
+        // Mesmo se o agente acabar os passos sem concluir, o teste que ele escreveu e conferido pelo executor.
+        if (proveTools.written.has(testPath) && (proof.result?.reproduzido || !proof.finished)) {
           // Conferencia independente: o teste sozinho tem que falhar, e pelo id do achado.
           proofFiles.set(f.id, testPath); await syncScript();
           const alone = await runSingle(testPath);
           const out = `${alone.stdout || ''}\n${alone.stderr || ''}`;
           proved = alone.exitCode !== 0 && (failingFindingIds(out, [f.id]).length > 0 || /\b(?:fail|falh|assert|expected)/i.test(out));
-          if (!proved) why = 'conferi o teste sozinho e ele não falhou pelo defeito';
+          if (!proved) why = proof.finished ? 'conferi o teste sozinho e ele não falhou pelo defeito' : `a tentativa de prova não terminou (${proof.error}) e o teste escrito não mostra o defeito`;
         } else if (proveTools.written.has(testPath)) {
           why = `o teste rodou mas não mostrou o defeito: ${why}`;
         } else if (proof.finished) {
@@ -890,11 +893,11 @@ export async function runExternalAudit(request, deps) {
         emit({ type: 'proof', proven: [pick(f)], unproven: [], tests: [testPath] });
 
         // Trava o comportamento atual do arquivo antes de mexer.
-        const lockPath = convention.pathFor(`trava-${f.id}`);
+        const lockPath = convention.pathFor(`trava-${f.id}`, f.file);
         if (!known.has(lockPath)) {
           const lockTools = toolsFor({ tests: [lockPath] });
           const lock = await agent({ system: `${LOCK_INSTRUCTION} Use write_test e run_test: o teste de trava precisa PASSAR agora.`, finish: { name: 'concluir_trava', description: 'Fim da trava.', parameters: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } }, required: ['ok'] } },
-            tools: lockTools.tools, maxSteps: 14, task: JSON.stringify({ achado: f, caminhoDoTeste: lockPath, regras: rules }) });
+            tools: lockTools.tools, maxSteps: 20, task: JSON.stringify({ achado: f, caminhoDoTeste: lockPath, exemplosDeTeste: convention.examplesFor(f.file), testeProva: testPath, regras: rules }) });
           if (lockTools.written.has(lockPath)) {
             const alone = await runSingle(lockPath);
             if (alone.exitCode === 0 && lock.result?.ok !== false) { lockFiles.set(f.id, lockPath); await syncScript(); }
@@ -905,7 +908,7 @@ export async function runExternalAudit(request, deps) {
 
         // Corrige rodando os testes, e depois verifica TUDO (todas as verificacoes, navegador).
         const fixTools = toolsFor({ sources: [f.file] });
-        const fix = await agent({ system: FIX_SYSTEM, finish: FIX_FINISH, tools: fixTools.tools, maxSteps: 26,
+        const fix = await agent({ system: FIX_SYSTEM, finish: FIX_FINISH, tools: fixTools.tools, maxSteps: 30,
           task: JSON.stringify({ achadoProvado: f, investigacao: investigation.get(f.id), arquivo: f.file, testeProva: testPath, testeTrava: lockFiles.get(f.id) || null, regras: rules }) });
         const changedSource = changed.has(f.file) && (await readProjectText(root, f.file, 2_000_000)) !== changed.get(f.file);
         let accepted = false; let message = fix.finished ? String(fix.result?.resumo || 'correção') : `a correção não terminou (${fix.error})`;
