@@ -1,13 +1,12 @@
 import { appendFile } from 'node:fs/promises';
-import { adminDb, getMediaStorageBucket } from '../server/lib/firebaseAdmin.js';
+import { adminDb } from '../server/lib/firebaseAdmin.js';
 import { ExternalAuditRunner } from '../server/externalAudit/externalAuditRunner.js';
-import { ExternalAuditService, type BucketLike, type DbLike } from '../server/externalAudit/externalAuditService.js';
+import { ExternalAuditService, type DbLike } from '../server/externalAudit/externalAuditService.js';
 import { resolveRepositoryWriteApi } from '../server/externalAudit/githubPullRequest.js';
 
 // Uso: --check (há pedidos na fila?) ou --run (processa a fila com o executor isolado).
 const service = new ExternalAuditService({
   db: adminDb as unknown as DbLike,
-  bucket: async () => (await getMediaStorageBucket()) as unknown as BucketLike,
   dispatch: async () => ({ success: true, message: 'executando no GitHub Actions' }),
   writeApi: (owner, repo) => resolveRepositoryWriteApi(owner, repo),
 });

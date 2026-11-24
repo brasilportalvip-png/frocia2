@@ -1,4 +1,4 @@
-import { adminDb, getMediaStorageBucket, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
+import { adminDb, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
 import { GithubAutomationService } from '../selfEvolution/githubAutomationService.js';
 import type { ExecutionParams } from '../ai/types/ai.js';
 import {
@@ -6,7 +6,6 @@ import {
   ExternalAuditError,
   ExternalAuditService,
   parseGithubRepoUrl,
-  type BucketLike,
   type DbLike,
   type ExternalAuditDoc,
 } from './externalAuditService.js';
@@ -123,7 +122,6 @@ export function externalAuditService(): ExternalAuditService {
   if (!isFirebaseAdminConfigured()) throw new ExternalAuditError('database_unavailable', 'Banco de dados indisponível no servidor.', 503);
   shared ||= new ExternalAuditService({
     db: adminDb as unknown as DbLike,
-    bucket: async () => (await getMediaStorageBucket()) as unknown as BucketLike,
     dispatch: () => GithubAutomationService.dispatchWorkflow(EXTERNAL_AUDIT_WORKFLOW, process.env.GITHUB_BASE_BRANCH || 'main'),
     writeApi: (owner, repo) => resolveRepositoryWriteApi(owner, repo),
   });
