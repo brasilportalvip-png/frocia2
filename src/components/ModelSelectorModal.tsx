@@ -1,5 +1,5 @@
-import React from 'react';
-import { Sparkles, Zap, Cpu, Check, ShieldAlert, Layers } from 'lucide-react';
+import React, { useEffect, useRef } from 'react';
+import { Sparkles, Zap, Cpu, Check, Layers } from 'lucide-react';
 
 export interface AIModelOption {
   id: string;
@@ -62,18 +62,79 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
   selectedModel,
   onSelectModel,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  // onClose chega como função nova a cada render do Header: guardada em ref para o efeito
+  // rodar só ao abrir/fechar (senão o foco pularia para o botão fechar a cada render).
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    window.requestAnimationFrame(() => {
+      closeButtonRef.current?.focus();
+    });
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onCloseRef.current();
+        return;
+      }
+
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+
+        if (focusable.length === 0) {
+          e.preventDefault();
+          return;
+        }
+
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      previouslyFocused?.focus();
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-2xl p-4 animate-in fade-in duration-200">
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="model-selector-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-2xl p-4 animate-in fade-in duration-200"
+    >
       <div className="w-full max-w-lg rounded-[32px] border border-white/20 bg-[#0a0a0e] p-6 shadow-2xl text-white space-y-6">
         <div className="flex items-center justify-between border-b border-white/10 pb-4">
           <div className="flex items-center gap-2.5">
             <Cpu className="w-5 h-5 text-amber-300" />
-            <h3 className="text-lg font-black text-white">Seletor de Modelos de Inteligência Artificial</h3>
+            <h3 id="model-selector-title" className="text-lg font-black text-white">Seletor de Modelos de Inteligência Artificial</h3>
           </div>
           <button
+            ref={closeButtonRef}
             onClick={onClose}
+            aria-label="Fechar seletor de modelos"
             className="text-white/50 hover:text-white glass-button p-2 rounded-full text-xs font-bold"
           >
             ✕
@@ -92,9 +153,19 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
             return (
               <div
                 key={model.id}
+                role="button"
+                tabIndex={0}
+                aria-pressed={isSelected}
                 onClick={() => {
                   onSelectModel(model.id);
                   onClose();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectModel(model.id);
+                    onClose();
+                  }
                 }}
                 className={`p-4 rounded-2xl border cursor-pointer transition-all flex items-start gap-3.5 relative ${
                   isSelected

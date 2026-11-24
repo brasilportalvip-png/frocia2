@@ -30,8 +30,6 @@ export const AvatarUploadModal: React.FC<AvatarUploadModalProps> = ({
 
   if (!isOpen) return null;
 
-  
-
   const handleSave = async () => {
     setIsSubmitting(true);
     setErrorMsg(null);
@@ -70,16 +68,22 @@ export const AvatarUploadModal: React.FC<AvatarUploadModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xl p-4 animate-in fade-in duration-200">
-      <div className="relative w-full max-w-md rounded-[32px] border border-white/20 bg-[#0a0a0d] p-6 shadow-2xl text-white space-y-6">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="avatar-modal-title"
+        className="relative w-full max-w-md rounded-[32px] border border-white/20 bg-[#0a0a0d] p-6 shadow-2xl text-white space-y-6"
+      >
         <button
           onClick={onClose}
+          aria-label="Fechar modal de foto de perfil"
           className="absolute top-5 right-5 text-white/50 hover:text-white p-2 rounded-full glass-button transition-colors"
         >
           <X className="w-4 h-4" />
         </button>
 
         <div className="text-center space-y-1">
-          <h3 className="text-xl font-black text-white">Alterar Foto de Perfil</h3>
+          <h3 id="avatar-modal-title" className="text-xl font-black text-white">Alterar Foto de Perfil</h3>
           <p className="text-xs text-white/60">
             Use uma imagem pública com endereço HTTPS
           </p>
@@ -114,8 +118,6 @@ export const AvatarUploadModal: React.FC<AvatarUploadModalProps> = ({
               </div>
             )}
           </div>
-
-          
         </div>
 
         {/* URL Input */}

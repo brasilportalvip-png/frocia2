@@ -28,7 +28,12 @@ export const CostEstimationModal: React.FC<CostEstimationModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center overflow-y-auto p-4 select-none">
-      <div className="w-full max-w-md glass-panel rounded-[32px] p-6 border border-amber-500/30 text-white space-y-5 relative shadow-2xl animate-in zoom-in-95 duration-200">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cost-estimation-title"
+        className="w-full max-w-md glass-panel rounded-[32px] p-6 border border-amber-500/30 text-white space-y-5 relative shadow-2xl animate-in zoom-in-95 duration-200"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 pb-4">
           <div className="flex items-center gap-2.5">
@@ -36,11 +41,15 @@ export const CostEstimationModal: React.FC<CostEstimationModalProps> = ({
               <Zap className="w-5 h-5 fill-slate-950" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-white">Confirmação de Transação de IA</h3>
+              <h3 id="cost-estimation-title" className="text-base font-bold text-white">Confirmação de Transação de IA</h3>
               <p className="text-xs text-amber-300/80 font-mono">Estimativa Transacional Segura</p>
             </div>
           </div>
-          <button onClick={onClose} className="p-2 rounded-full glass-button text-white/70 hover:text-white">
+          <button
+            onClick={onClose}
+            aria-label="Fechar estimativa de custo"
+            className="p-2 rounded-full glass-button text-white/70 hover:text-white"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
