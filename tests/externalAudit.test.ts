@@ -14,9 +14,10 @@ import {
   validateFindings,
   requestFindings,
   auditErrorMessage,
+  reviewChange,
 } from '../worker/external-audit.mjs';
 import { addTestsToScript, failingFindingIds, testConvention } from '../worker/external-audit-quality.mjs';
-import { runAgent, singleTestCommand } from '../worker/external-audit-agent.mjs';
+import { compactHistory, provesDefect, runAgent, singleTestCommand } from '../worker/external-audit-agent.mjs';
 import { run } from '../worker/sandbox-process.mjs';
 import {
   decodeZipUpload,
@@ -237,7 +238,7 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     { severity: 'alta', category: 'bug', file: 'src/soma.js', line: 1, title: 'Soma subtrai', evidence: 'a - b', recommendation: 'usar a + b' },
     { severity: 'alta', category: 'seguranca', file: 'src/recibo.js', line: 2, title: 'Recibo inseguro', evidence: 'window.open', recommendation: 'trocar' },
   ];
-  type Opts = { fixContent?: string; review?: 'aprovar' | 'rejeitar'; browserAfterError?: string; externalReviewer?: boolean; proofWrong?: boolean; proofNeverFinishes?: boolean };
+  type Opts = { fixContent?: string; review?: 'aprovar' | 'rejeitar'; browserAfterError?: string; externalReviewer?: boolean; proofWrong?: boolean; proofNeverFinishes?: boolean; proofTypeError?: boolean; deadDuplicate?: boolean };
   function deps(options: Opts = {}) {
     const calls: any[] = []; const events: any[] = []; const prompts: any[] = []; const toolCalls: string[] = [];
     const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
@@ -254,6 +255,10 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
         if (file.endsWith('froc-prova-trava-a01.test.js')) return result(!lockFails(), lockFails() ? '× TRAVA-A01: negativos' : '✓ TRAVA-A01');
         return result(true);
       }
+      if (args[1] === 'typecheck') {
+        const bad = options.proofTypeError && read('tests/froc-prova-a01.test.js');
+        return result(!bad, bad ? "tests/froc-prova-a01.test.js(1,7): error TS2304: Cannot find name 'soma'." : '');
+      }
       if (args[1] === 'test') return result(!proofFails() && !lockFails(), proofFails() ? 'FAIL tests/froc-prova-a01.test.js > A01: soma soma' : '');
       if (args[1] === 'build') return result(read('src/build.txt').startsWith('ok'));
       return result(true);
@@ -263,7 +268,8 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     const generateContent = async (request: any) => {
       prompts.push(request);
       const sys = String(request.config.systemInstruction);
-      if (sys.includes('comite de auditoria')) return answer({ summary: 'Dois achados.', findings });
+      if (sys.includes('comite de auditoria')) return answer({ summary: 'Achados.', findings: options.deadDuplicate
+        ? [findings[0], { ...findings[1], title: 'Recibo morto' }, { ...findings[1], line: 1, category: 'bug', title: 'Outro problema no recibo' }] : findings });
       if (sys.includes('revisor independente')) return answer({ files: [{ path: 'src/soma.js', verdict: options.review ?? 'aprovar', reason: options.review === 'rejeitar' ? 'muda o comportamento além do defeito' : 'corrige exatamente o defeito' }] });
       // Agente: decide a próxima ferramenta pelo papel e pelo número de passos já dados.
       const step = request.contents.filter((c: any) => c.role === 'model').length;
@@ -272,6 +278,7 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
       toolCalls.push(`${sys.slice(0, 20)}#${step}`);
       if (sys.includes('investigando UM achado')) {
         if (step === 0) return call('search', { pattern: id === 'A01' ? 'soma\\(' : 'abre\\(' });
+        if (options.deadDuplicate && id !== 'A01') return call('concluir_investigacao', { real: true, afeta_o_site: false, decisao_do_dono: false, evidencia: 'ninguém importa src/recibo.js' });
         return call('concluir_investigacao', id === 'A01'
           ? { real: true, afeta_o_site: true, decisao_do_dono: false, evidencia: 'src/index.js:2 usa soma(2, 3) e espera 5' }
           : { real: false, afeta_o_site: true, decisao_do_dono: false, evidencia: 'o comentário em src/recibo.js explica que window.open é necessário' });
@@ -326,7 +333,59 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     const { deps: d } = deps({ proofWrong: true });
     const result = await runExternalAudit(request(), d);
     expect(result.files).toEqual([]);
-    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('conferi o teste sozinho e ele não falhou pelo defeito');
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toBe('conferi o teste sozinho: ele não falhou pelo defeito (ou falhou por erro de carregamento)');
+  });
+
+  it('teste-prova que não compila na checagem de tipos não conta como prova', async () => {
+    const { deps: d } = deps({ proofTypeError: true });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
+    expect(result.undecided.find((f: any) => f.id === 'A01')?.reason).toMatch(/não compila na checagem de tipos do projeto: .*TS2304/);
+  });
+
+  it('segundo achado no mesmo arquivo morto não gasta outra investigação', async () => {
+    const { events, deps: d } = deps({ deadDuplicate: true });
+    const result = await runExternalAudit(request(), d);
+    const inv = events.filter(e => e.type === 'investigation');
+    expect(inv.map(e => [e.id, e.verdict, e.steps > 0])).toEqual([['A01', 'real', true], ['A02', 'morto', true], ['A03', 'morto', false]]);
+    expect(result.undecided.map((f: any) => f.id).sort()).toEqual(['A02', 'A03']);
+  });
+
+  it('prova só conta quando a falha é do teste do achado, não erro de carregamento nem nome de arquivo', () => {
+    expect(provesDefect('× A01: soma soma\nAssertionError: expected -1 to be 5', 'A01', 'tests/froc-prova-a01.test.ts')).toBe(true);
+    expect(provesDefect('FAIL tests/froc-prova-a01.test.ts [ tests/froc-prova-a01.test.ts ]\nError: Failed to load url ../src/x', 'A01', 'tests/froc-prova-a01.test.ts')).toBe(false);
+    expect(provesDefect('FAIL tests/froc-prova-a01.test.ts\nSyntaxError: Unexpected token', 'A01', 'tests/froc-prova-a01.test.ts')).toBe(false);
+    expect(provesDefect(' FAIL  tests/froc-prova-a01.test.tsx > A01: botão exporta sem título\nAssertionError: expected', 'A01', 'tests/froc-prova-a01.test.tsx')).toBe(true);
+  });
+
+  it('sem tempo: não começa novas investigações e entrega o resto como pendente', async () => {
+    const { events, deps: d } = deps();
+    const result = await runExternalAudit(request(), { ...d, budgetMs: -1 });
+    expect(result.files).toEqual([]);
+    expect(events.filter(e => e.type === 'investigation')).toEqual([]);
+    expect(result.undecided.map((f: any) => f.reason)).toEqual(['não deu tempo de investigar nesta auditoria; fica para a próxima', 'não deu tempo de investigar nesta auditoria; fica para a próxima']);
+  });
+
+  it('revisor recebe só o trecho alterado de arquivo grande, com contexto', () => {
+    const lines = Array.from({ length: 20000 }, (_, i) => `const linha${i} = ${i};`);
+    const before = lines.join('\n');
+    const after = [...lines.slice(0, 10000), 'const corrigida = 1;', ...lines.slice(10001)].join('\n');
+    const r = reviewChange('src/grande.ts', before, after);
+    expect(r.trechoAlterado).toBe(true);
+    expect(r.after).toContain('10001: const corrigida = 1;');
+    expect(r.before).toContain('10001: const linha10000 = 10000;');
+    expect(r.after.split('\n').length).toBe(61);
+    expect(reviewChange('a.ts', 'x', 'y')).toEqual({ path: 'a.ts', before: 'x', after: 'y' });
+  });
+
+  it('histórico do agente: resultados antigos grandes são resumidos, os recentes ficam inteiros', () => {
+    const big = 'x'.repeat(5000);
+    const contents: any[] = [{ role: 'user', parts: [{ text: 'tarefa' }] }];
+    for (let i = 0; i < 10; i++) contents.push({ role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { result: big } } }] });
+    compactHistory(contents);
+    expect(contents[0].parts[0].text).toBe('tarefa');
+    expect(contents[1].parts[0].functionResponse.response.result.length).toBeLessThan(1700);
+    expect(contents.at(-1).parts[0].functionResponse.response.result).toBe(big);
   });
 
   it('agente que esgota os passos sem concluir: o teste que ele escreveu ainda é conferido pelo executor', async () => {

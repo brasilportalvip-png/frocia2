@@ -17,7 +17,7 @@ import {
   ruleFileCandidates, testConvention, addTestsToScript, failingFindingIds,
 } from './external-audit-quality.mjs';
 import { browserCheck as realBrowserCheck, newBrowserErrors } from './external-audit-browser.mjs';
-import { buildTools, runAgent, singleTestCommand, INVESTIGATE_FINISH, INVESTIGATE_SYSTEM, PROVE_FINISH, PROVE_SYSTEM, FIX_FINISH, FIX_SYSTEM } from './external-audit-agent.mjs';
+import { buildTools, runAgent, singleTestCommand, provesDefect, INVESTIGATE_FINISH, INVESTIGATE_SYSTEM, PROVE_FINISH, PROVE_SYSTEM, FIX_FINISH, FIX_SYSTEM } from './external-audit-agent.mjs';
 import { patchThinkingConfig } from './generation-contract.mjs';
 
 export const AUDIT_LIMITS = Object.freeze({
@@ -647,6 +647,24 @@ export function buildReport({ sourceLabel, baseSha, plan, before, after, analysi
 // ---------------------------------------------------------------------------
 // Execucao da auditoria
 // ---------------------------------------------------------------------------
+/**
+ * O que o revisor recebe de cada arquivo: antes/depois inteiros quando cabem; em arquivo grande,
+ * so o trecho alterado com 30 linhas de contexto (o revisor nao se perde nem estoura o limite).
+ */
+export function reviewChange(p, before, after, maxChars = 160_000) {
+  before = before ?? ''; after = after ?? '';
+  if (before.length + after.length <= maxChars) return { path: p, before, after };
+  const a = before.split('\n'); const b = after.split('\n');
+  let start = 0; while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length; let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+  const from = Math.max(0, start - 30);
+  const num = (lines, offset) => lines.map((l, i) => `${offset + i + 1}: ${l}`).join('\n');
+  const cut = t => (t.length > maxChars / 2 ? `${t.slice(0, maxChars / 2)}\n...[cortado]` : t);
+  return { path: p, trechoAlterado: true, aviso: 'arquivo grande: so o trecho alterado, com 30 linhas de contexto antes e depois, numeradas pela linha original',
+    before: cut(num(a.slice(from, Math.min(a.length, endA + 30)), from)), after: cut(num(b.slice(from, Math.min(b.length, endB + 30)), from)) };
+}
+
 async function git(runner, cwd, args, timeout = 120_000) {
   const result = await runner('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Froc IA', '-c', 'user.email=auditoria@froc.ia', ...args], cwd, timeout, { GIT_TERMINAL_PROMPT: '0' }, true);
   if (result.exitCode !== 0) {
@@ -669,6 +687,9 @@ export async function runExternalAudit(request, deps) {
   const model = deps.model || 'gemini-3.8-flash';
   const cleanup = deps.cleanup || killSandboxProcesses;
   const notes = [];
+  // Reserva 30 min antes do limite do executor para revisar, conferir e entregar o que ja ficou pronto.
+  const softDeadline = Date.now() + (deps.budgetMs ?? AUDIT_LIMITS.jobMs - 30 * 60_000);
+  const outOfTime = () => Date.now() > softDeadline;
   const work = await fs.mkdtemp(path.join(deps.tmpdir || os.tmpdir(), 'froc-audit-'));
   const root = path.join(work, 'repo');
   try {
@@ -826,6 +847,12 @@ export async function runExternalAudit(request, deps) {
       const agent = options => runAgent({ generateContent: deps.generateContent, model, wait: deps.wait, ...options,
         onStep: step => deps.onDiagnostic?.({ event: 'agent_step', ...step }) });
       const typecheckCheck = plan.checks.find(c => c.id === 'typecheck');
+      /** Erros de tipo que citam este arquivo (o teste novo precisa compilar no projeto). */
+      const typeErrorsIn = async file => {
+        if (!typecheckCheck) return '';
+        const r = await runCheck(runner, root, typecheckCheck, 18 * 60_000).finally(() => cleanup());
+        return r.passed ? '' : (r.scan || r.output).split('\n').filter(l => l.includes(file)).slice(0, 20).join('\n');
+      };
       const runSingle = async file => {
         const { command, args } = singleTestCommand(testScript, file);
         try { return await runner(command, args, root, 6 * 60_000, {}, true); } finally { await cleanup(); }
@@ -834,7 +861,15 @@ export async function runExternalAudit(request, deps) {
       // 1) Investigar: o achado e real? o codigo e usado pelo site? e decisao do dono?
       emit({ type: 'investigate_start', findings: actionable.map(pick) });
       const confirmed = []; const investigation = new Map();
+      const deadFiles = new Map(); // arquivo que o site nao usa -> evidencia (vale para todos os achados dele)
       for (const f of actionable) {
+        if (outOfTime()) { undecided.push({ ...pick(f), reason: 'não deu tempo de investigar nesta auditoria; fica para a próxima' }); continue; }
+        if (deadFiles.has(f.file)) {
+          const reason = `investigado: o código não é usado pelo site (só testes ou código parado) — ${deadFiles.get(f.file)}`;
+          undecided.push({ ...pick(f), reason });
+          emit({ type: 'investigation', id: f.id, title: f.title, file: f.file, verdict: 'morto', evidence: `mesmo arquivo de um achado já investigado: ${deadFiles.get(f.file)}`.slice(0, 400), steps: 0 });
+          continue;
+        }
         const { tools } = toolsFor({});
         const out = await agent({ system: INVESTIGATE_SYSTEM, finish: INVESTIGATE_FINISH, tools, maxSteps: 14,
           task: JSON.stringify({ achado: f, regras: rules, dica: 'Comece lendo o arquivo do achado e procurando (search) quem usa o simbolo.' }) });
@@ -843,7 +878,7 @@ export async function runExternalAudit(request, deps) {
         if (!out.finished) { verdict = 'inconclusivo'; reason = `a investigação não terminou (${out.error})`; }
         else if (!r.real) { verdict = 'falso'; reason = `investigado: não é defeito — ${String(r.evidencia || '').slice(0, 300)}`; }
         else if (r.decisao_do_dono) { verdict = 'dono'; reason = `investigado: é decisão do projeto, não defeito — ${String(r.evidencia || '').slice(0, 300)}`; }
-        else if (!r.afeta_o_site) { verdict = 'morto'; reason = `investigado: o código não é usado pelo site (só testes ou código parado) — ${String(r.evidencia || '').slice(0, 300)}`; }
+        else if (!r.afeta_o_site) { verdict = 'morto'; reason = `investigado: o código não é usado pelo site (só testes ou código parado) — ${String(r.evidencia || '').slice(0, 300)}`; deadFiles.set(f.file, String(r.evidencia || '').slice(0, 300)); }
         else { verdict = 'real'; confirmed.push(f); investigation.set(f.id, r); }
         if (verdict !== 'real') undecided.push({ ...pick(f), reason });
         emit({ type: 'investigation', id: f.id, title: f.title, file: f.file, verdict, evidence: String(r.evidencia || reason || '').slice(0, 400), steps: out.steps });
@@ -852,13 +887,14 @@ export async function runExternalAudit(request, deps) {
       // 2) Para cada defeito confirmado: provar rodando -> travar -> corrigir rodando -> verificar tudo.
       for (const f of confirmed.slice(6)) undecided.push({ ...pick(f), reason: 'defeito real confirmado; fica para a próxima auditoria (até 6 correções por vez)' });
       for (const f of confirmed.slice(0, 6)) {
+        if (outOfTime()) { undecided.push({ ...pick(f), reason: 'defeito real confirmado; não deu tempo de provar e corrigir nesta auditoria, fica para a próxima' }); continue; }
         const testPath = convention.pathFor(f.id, f.file);
         if (known.has(testPath)) { undecided.push({ ...pick(f), reason: 'já existe um arquivo com o nome do teste-prova' }); continue; }
         emit({ type: 'proof_start', findings: [pick(f)] });
         const proveTools = toolsFor({ tests: [testPath] });
         if (typecheckCheck) {
           proveTools.tools.run_typecheck = {
-            decl: { name: 'run_typecheck', description: 'Roda a checagem de tipos do projeto e devolve so os erros do seu teste.', parameters: { type: 'OBJECT', properties: {} } },
+            decl: { name: 'run_typecheck', description: 'Roda a checagem de tipos do projeto e devolve so os erros do seu teste.' },
             run: async () => {
               const r = await runCheck(runner, root, typecheckCheck, 18 * 60_000).finally(() => cleanup());
               const mine = (r.scan || r.output).split('\n').filter(l => l.includes(testPath)).slice(0, 40).join('\n');
@@ -876,8 +912,12 @@ export async function runExternalAudit(request, deps) {
           proofFiles.set(f.id, testPath); await syncScript();
           const alone = await runSingle(testPath);
           const out = `${alone.stdout || ''}\n${alone.stderr || ''}`;
-          proved = alone.exitCode !== 0 && (failingFindingIds(out, [f.id]).length > 0 || /\b(?:fail|falh|assert|expected)/i.test(out));
-          if (!proved) why = proof.finished ? 'conferi o teste sozinho e ele não falhou pelo defeito' : `a tentativa de prova não terminou (${proof.error}) e o teste escrito não mostra o defeito`;
+          proved = alone.exitCode !== 0 && provesDefect(out, f.id, testPath);
+          if (!proved) why = proof.finished ? 'conferi o teste sozinho: ele não falhou pelo defeito (ou falhou por erro de carregamento)' : `a tentativa de prova não terminou (${proof.error}) e o teste escrito não mostra o defeito`;
+          if (proved) {
+            const typeErrors = await typeErrorsIn(testPath);
+            if (typeErrors) { proved = false; why = `o teste-prova não compila na checagem de tipos do projeto: ${typeErrors.split('\n')[0].slice(0, 160)}`; }
+          }
         } else if (proveTools.written.has(testPath)) {
           why = `o teste rodou mas não mostrou o defeito: ${why}`;
         } else if (proof.finished) {
@@ -900,17 +940,19 @@ export async function runExternalAudit(request, deps) {
             tools: lockTools.tools, maxSteps: 20, task: JSON.stringify({ achado: f, caminhoDoTeste: lockPath, exemplosDeTeste: convention.examplesFor(f.file), testeProva: testPath, regras: rules }) });
           if (lockTools.written.has(lockPath)) {
             const alone = await runSingle(lockPath);
-            if (alone.exitCode === 0 && lock.result?.ok !== false) { lockFiles.set(f.id, lockPath); await syncScript(); }
+            if (alone.exitCode === 0 && lock.result?.ok !== false && !(await typeErrorsIn(lockPath))) { lockFiles.set(f.id, lockPath); await syncScript(); }
             else await restore(lockPath);
           }
         }
         emit({ type: 'lock', tests: lockFiles.has(f.id) ? [lockFiles.get(f.id)] : [], dropped: 0 });
 
         // Corrige rodando os testes, e depois verifica TUDO (todas as verificacoes, navegador).
+        // Foto do arquivo antes DESTA correcao: se ela falhar, volta para ca (e nao desfaz correcoes anteriores no mesmo arquivo).
+        const beforeFix = await readProjectText(root, f.file, 2_000_000);
         const fixTools = toolsFor({ sources: [f.file] });
         const fix = await agent({ system: FIX_SYSTEM, finish: FIX_FINISH, tools: fixTools.tools, maxSteps: 30,
           task: JSON.stringify({ achadoProvado: f, investigacao: investigation.get(f.id), arquivo: f.file, testeProva: testPath, testeTrava: lockFiles.get(f.id) || null, regras: rules }) });
-        const changedSource = changed.has(f.file) && (await readProjectText(root, f.file, 2_000_000)) !== changed.get(f.file);
+        const changedSource = (await readProjectText(root, f.file, 2_000_000)) !== beforeFix;
         let accepted = false; let message = fix.finished ? String(fix.result?.resumo || 'correção') : `a correção não terminou (${fix.error})`;
         let merged = current;
         if (changedSource) {
@@ -924,7 +966,10 @@ export async function runExternalAudit(request, deps) {
         if (accepted) {
           current = merged; proven.push(f);
         } else {
-          await restore(f.file);
+          if (changedSource) {
+            if (beforeFix === changed.get(f.file)) await restore(f.file);
+            else await writeProjectFile(root, f.file, beforeFix, fileOwnership);
+          }
           for (const map of [proofFiles, lockFiles]) { const t = map.get(f.id); if (t) { await restore(t); map.delete(f.id); } }
           await syncScript();
           undecided.push({ ...pick(f), reason: `provado, mas a correção não passou: ${message}`.slice(0, 300) });
@@ -941,7 +986,7 @@ export async function runExternalAudit(request, deps) {
       try {
         const reviewInput = {
           rules, provenFindings: [...proven, ...rounds.filter(r => r.accepted).map(r => ({ title: r.message }))],
-          changes: await Promise.all(reviewable.map(async p => ({ path: p, before: changed.get(p), after: await readProjectText(root, p, 1_000_000) }))),
+          changes: await Promise.all(reviewable.map(async p => reviewChange(p, changed.get(p), await readProjectText(root, p, 1_000_000)))),
           proofTests: await sourcesOf([...proofFiles.values()]), lockTests: await sourcesOf([...lockFiles.values()]) };
         // Revisor de outra empresa quando configurado (mais independente); senao, outra chamada do Gemini.
         if (deps.externalReviewer) {
@@ -1045,7 +1090,7 @@ export function registerExternalAudit(app, authenticate, sendSigned, deps) {
     runExternalAudit(request, {
       ...deps,
       model: typeof deps.model === 'function' ? deps.model() : deps.model,
-      emit: event => { if (job.result.status === 'running' && job.events.length < 50) job.events.push({ ...event, at: new Date().toISOString() }); },
+      emit: event => { if (job.result.status === 'running' && job.events.length < 400) job.events.push({ ...event, at: new Date().toISOString() }); },
     })
       .then(result => { if (job.result.status === 'running') job.result = { ...result, nonce: request.nonce, auditId: request.auditId }; })
       .catch(error => {
