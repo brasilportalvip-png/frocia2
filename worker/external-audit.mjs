@@ -648,6 +648,39 @@ export function buildReport({ sourceLabel, baseSha, plan, before, after, analysi
 // Execucao da auditoria
 // ---------------------------------------------------------------------------
 /**
+ * O "npm test" do projeto rodou mesmo o teste-prova? Se a saida lista arquivos de teste
+ * (vitest/jest) e o teste-prova nao aparece (nem o id do achado), ele esta fora do que o
+ * CI roda. Saidas que nao listam arquivos nao sao julgadas (evita falso alarme).
+ */
+export function testRuns(output, testPaths, id, projectTests = []) {
+  const text = String(output || '');
+  const base = p => String(p).split('/').pop();
+  if (testPaths.some(p => text.includes(base(p))) || new RegExp(`\\b${id}\\b`).test(text)) return true;
+  const listsFiles = projectTests.filter(p => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p)).some(p => text.includes(base(p)));
+  return !listsFiles;
+}
+
+/** Onde o arquivo alterado e usado (para o revisor ver como o componente/funcao e chamado). */
+export async function callersOf(root, file, projectFiles, readText, max = 3) {
+  const stem = String(file).split('/').pop().replace(/\.[^.]+$/, '');
+  if (!stem || stem === 'index') return [];
+  const out = [];
+  for (const p of projectFiles) {
+    if (out.length >= max || p === file || !/\.[cm]?[jt]sx?$/.test(p) || /(?:^|\/)(?:tests?|e2e|__tests__)\/|\.(?:test|spec)\./.test(p)) continue;
+    const text = await readText(p);
+    if (!text || !new RegExp(`from\\s+['"][^'"]*/${stem}(?:\\.[jt]sx?)?['"]`).test(text)) continue;
+    const lines = text.split('\n');
+    const hits = [];
+    lines.forEach((l, i) => { if (l.includes(stem)) hits.push(i); });
+    const keep = new Set();
+    for (const i of hits.slice(0, 6)) for (let k = Math.max(0, i - 3); k <= Math.min(lines.length - 1, i + 8); k++) keep.add(k);
+    const snippet = [...keep].sort((a, b) => a - b).map(k => `${k + 1}: ${lines[k]}`).join('\n').slice(0, 4000);
+    out.push({ path: p, trecho: snippet });
+  }
+  return out;
+}
+
+/**
  * O que o revisor recebe de cada arquivo: antes/depois inteiros quando cabem; em arquivo grande,
  * so o trecho alterado com 30 linhas de contexto (o revisor nao se perde nem estoura o limite).
  */
@@ -959,8 +992,10 @@ export async function runExternalAudit(request, deps) {
           merged = await recheck(false);
           const testOk = merged.find(r => r.id === 'test')?.passed;
           const browserNew = testOk && !regressed(merged).length ? await browserRegression(merged) : [];
-          accepted = Boolean(testOk && !regressed(merged).length && !browserNew.length);
-          if (!accepted) message = browserNew.length ? `desfeita: erro novo no navegador (${browserNew[0].path}: ${browserNew[0].error})`
+          const testRun = merged.find(r => r.id === 'test');
+          const runsProof = testRuns(testRun?.scan || testRun?.output || '', [testPath, lockFiles.get(f.id)].filter(Boolean), f.id, files.map(x => x.path));
+          accepted = Boolean(testOk && runsProof && !regressed(merged).length && !browserNew.length);
+          if (!accepted) message = testOk && !runsProof ? 'desfeita: o teste-prova não roda no "npm test" do projeto (ficaria sem proteger nada no CI)' : browserNew.length ? `desfeita: erro novo no navegador (${browserNew[0].path}: ${browserNew[0].error})`
             : !testOk ? 'desfeita: os testes não passaram todos depois da correção' : `desfeita porque quebrou: ${regressed(merged).map(r => r.id).join(', ')}`;
         } else if (fix.finished) message = 'o agente não alterou o arquivo';
         if (accepted) {
@@ -986,7 +1021,8 @@ export async function runExternalAudit(request, deps) {
       try {
         const reviewInput = {
           rules, provenFindings: [...proven, ...rounds.filter(r => r.accepted).map(r => ({ title: r.message }))],
-          changes: await Promise.all(reviewable.map(async p => reviewChange(p, changed.get(p), await readProjectText(root, p, 1_000_000)))),
+          changes: await Promise.all(reviewable.map(async p => ({ ...reviewChange(p, changed.get(p), await readProjectText(root, p, 1_000_000)),
+            ondeEUsado: await callersOf(root, p, files.map(x => x.path), q => readProjectText(root, q, 400_000)) }))),
           proofTests: await sourcesOf([...proofFiles.values()]), lockTests: await sourcesOf([...lockFiles.values()]) };
         // Revisor de outra empresa quando configurado (mais independente); senao, outra chamada do Gemini.
         if (deps.externalReviewer) {

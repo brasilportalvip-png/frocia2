@@ -15,6 +15,8 @@ import {
   requestFindings,
   auditErrorMessage,
   reviewChange,
+  testRuns,
+  callersOf,
 } from '../worker/external-audit.mjs';
 import { addTestsToScript, failingFindingIds, testConvention } from '../worker/external-audit-quality.mjs';
 import { compactHistory, provesDefect, runAgent, singleTestCommand } from '../worker/external-audit-agent.mjs';
@@ -364,6 +366,26 @@ describe('auditoria externa: agente que investiga, prova rodando, trava e corrig
     expect(result.files).toEqual([]);
     expect(events.filter(e => e.type === 'investigation')).toEqual([]);
     expect(result.undecided.map((f: any) => f.reason)).toEqual(['não deu tempo de investigar nesta auditoria; fica para a próxima', 'não deu tempo de investigar nesta auditoria; fica para a próxima']);
+  });
+
+  it('teste-prova fora do que o "npm test" roda não conta (ex.: gravado em e2e/)', () => {
+    const project = ['tests/a.test.ts', 'tests/b.test.tsx', 'e2e/froc-prova-a04.test.tsx'];
+    const vitestOut = ' ✓ tests/a.test.ts (3 tests) 10ms\n ✓ tests/b.test.tsx (2 tests) 20ms\n Test Files  2 passed (2)';
+    expect(testRuns(vitestOut, ['e2e/froc-prova-a04.test.tsx'], 'A04', project)).toBe(false);
+    expect(testRuns(`${vitestOut}\n ✓ tests/froc-prova-a04.test.tsx (1 test)`, ['tests/froc-prova-a04.test.tsx'], 'A04', project)).toBe(true);
+    expect(testRuns('ok 1 - A04: modal tem role dialog', ['tests/froc-prova-a04.test.ts'], 'A04', project)).toBe(true);
+    expect(testRuns('.....\n5 passing', ['tests/froc-prova-a04.test.ts'], 'A04', project)).toBe(true);
+  });
+
+  it('revisor vê onde o componente é usado (ex.: onClose criado a cada render)', async () => {
+    const texts: Record<string, string> = {
+      'src/components/Header.tsx': "import { ModelSelectorModal } from './ModelSelectorModal';\nexport function Header() {\n  return (\n    <ModelSelectorModal\n      isOpen={open}\n      onClose={() => setOpen(false)}\n    />\n  );\n}\n",
+      'src/components/Outro.tsx': 'export const x = 1;\n',
+      'tests/modal.test.tsx': "import { ModelSelectorModal } from '../src/components/ModelSelectorModal';\n",
+    };
+    const out = await callersOf('/r', 'src/components/ModelSelectorModal.tsx', Object.keys(texts), async (p: string) => texts[p]);
+    expect(out.map((c: any) => c.path)).toEqual(['src/components/Header.tsx']);
+    expect(out[0].trecho).toContain('onClose={() => setOpen(false)}');
   });
 
   it('revisor recebe só o trecho alterado de arquivo grande, com contexto', () => {
