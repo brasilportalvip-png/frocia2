@@ -14,6 +14,7 @@ import { resolveRepositoryWriteApi } from './githubPullRequest.js';
 import {
   auditRequestUrls,
   githubUrlsIn,
+  isAuditFollowUp,
   isAuditStatusQuestion,
   isMergeOkCommand,
   isOpenPullRequestCommand,
@@ -34,7 +35,8 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   const conversationId = params.conversationId;
   const urls = githubUrlsIn(prompt);
   // Sem nenhum sinal de auditoria, nem consulta o banco: a mensagem segue para o chat normal.
-  if (!urls.length && !isMergeOkCommand(prompt) && !isOpenPullRequestCommand(prompt) && !isAuditStatusQuestion(prompt) &&
+  const followUp = isAuditFollowUp(prompt);
+  if (!urls.length && !followUp && !isMergeOkCommand(prompt) && !isOpenPullRequestCommand(prompt) && !isAuditStatusQuestion(prompt) &&
       !(auditRequestUrls(prompt) && isZipAuditRequest(prompt))) return null;
   const audits = () => service.forConversation(params.uid, conversationId);
 
@@ -60,12 +62,18 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
     return `⚠️ Não consegui abrir o Pull Request: ${pr.error}`;
   }
 
+  // "ok" / "e aí?" enquanto a auditoria anda: responde o andamento real (o chat comum não sabe dele).
+  if (followUp) {
+    const active = (await audits()).find(a => a.status === 'queued' || a.status === 'running');
+    if (!active) return null;
+    return auditProgressText(active, service.now());
+  }
+
   // "como está a auditoria?"
   if (isAuditStatusQuestion(prompt)) {
     const latest = (await audits())[0];
     if (!latest) return null;
-    if (latest.status === 'queued') return `A auditoria de **${latest.label}** está na fila esperando o executor${latest.dispatch?.success ? ' (já acionado)' : ' (ele roda sozinho de hora em hora)'}.`;
-    if (latest.status === 'running') return `A auditoria de **${latest.label}** está rodando agora. Já escrevi ${latest.messageCount} atualização(ões) nesta conversa; as próximas aparecem aqui sozinhas.`;
+    if (latest.status === 'queued' || latest.status === 'running') return auditProgressText(latest, service.now());
     if (latest.status === 'failed') return `A auditoria de **${latest.label}** parou: ${latest.error || 'erro no executor'}. Mande o pedido de novo para eu refazer.`;
     return latest.pr?.url
       ? `A auditoria de **${latest.label}** terminou. Pull Request: ${latest.pr.url}${latest.merge?.status === 'merged' ? ' (já mesclado ✅)' : ' — falta o seu Merge.'}`
@@ -93,6 +101,21 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   return created.source.type === 'zip' && !created.target
     ? `${started}\n\nComo veio em ZIP, no fim vou precisar do link do repositório no GitHub para abrir o PR (pode mandar já ou quando eu terminar).`
     : started;
+}
+
+/** Andamento real de uma auditoria que ainda não terminou. */
+export function auditProgressText(audit: ExternalAuditDoc, now: number): string {
+  const minutes = Math.max(0, Math.round((now - audit.createdAt) / 60_000));
+  const since = minutes < 1 ? 'agora há pouco' : `há ${minutes} min`;
+  if (audit.status === 'queued') {
+    const late = minutes >= 10;
+    return `A auditoria de **${audit.label}** foi pedida ${since} e está na fila do executor${audit.dispatch?.success ? ' (já acionado no GitHub Actions)' : ''}. ` +
+      (late ? 'Ainda não começou: se o disparo não pegou, o executor roda sozinho de hora em hora e eu escrevo aqui quando começar.'
+        : 'Primeiro o GitHub Actions monta o executor isolado (leva alguns minutos); quando ele baixar o projeto, eu escrevo aqui.');
+  }
+  return `A auditoria de **${audit.label}** está rodando (pedida ${since}). ` +
+    (audit.messageCount ? `Já escrevi ${audit.messageCount} atualização(ões) acima; ` : 'O executor já pegou o pedido; ') +
+    'as próximas etapas aparecem aqui sozinhas. Instalar, testar e corrigir um projeto inteiro costuma levar de 10 a 40 minutos.';
 }
 
 let shared: ExternalAuditService | null = null;
