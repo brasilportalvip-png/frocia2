@@ -2,18 +2,19 @@
  * Textos que o Froc IA escreve na conversa durante a auditoria.
  * Só relatam o que o executor realmente fez (nada é inventado ou presumido).
  */
-export interface AuditCheckSummary { id: string; command: string; passed: boolean; skipped?: boolean; exitCode: number | null; excerpt?: string }
+export interface AuditCheckSummary { id: string; command: string; passed: boolean; skipped?: boolean; exitCode: number | null; excerpt?: string; environment?: string[] }
 export interface AuditFindingSummary { id: string; severity: 'critica' | 'alta' | 'media' | 'baixa'; category: string; file: string | null; line: number | null; title: string; evidence?: string; recommendation?: string }
 
 const SEVERITY = { critica: '🔴 Crítica', alta: '🟠 Alta', media: '🟡 Média', baixa: '⚪ Baixa' } as const;
 
 function checkLine(check: AuditCheckSummary): string {
   if (check.skipped) return `- \`${check.command}\` — não rodou (a instalação falhou)`;
+  if (!check.passed && check.environment?.length) return `- \`${check.command}\` — ✅ passou, menos o(s) teste(s) que precisam de um serviço que o executor não tem (ex.: banco): ${check.environment.join('; ')}`;
   return `- \`${check.command}\` — ${check.passed ? '✅ passou' : `❌ falhou (código ${check.exitCode})`}`;
 }
 
 function excerptBlock(checks: AuditCheckSummary[]): string {
-  const failing = checks.filter(c => !c.passed && !c.skipped && c.excerpt).slice(0, 2);
+  const failing = checks.filter(c => !c.passed && !c.skipped && c.excerpt && !c.environment?.length).slice(0, 2);
   return failing.map(c => `\n\nSaída de \`${c.command}\` (final):\n\`\`\`\n${String(c.excerpt).slice(-1200)}\n\`\`\``).join('');
 }
 
@@ -29,7 +30,7 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
     case 'checks_before': {
       const checks = (event.checks || []) as AuditCheckSummary[];
       if (!checks.length) return null;
-      const failing = checks.filter(c => !c.passed && !c.skipped).length;
+      const failing = checks.filter(c => !c.passed && !c.skipped && !c.environment?.length).length;
       return `🧪 **Antes de mexer em qualquer coisa:**\n${checks.map(checkLine).join('\n')}\n\n${failing ? `${failing} verificação(ões) falhando. Agora a IA está lendo o código e as saídas para achar as causas.` : 'Tudo passou. Agora a IA está lendo o código para achar defeitos que os testes não pegam.'}${excerptBlock(checks)}`;
     }
     case 'findings': {

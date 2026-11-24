@@ -325,9 +325,12 @@ export function addTestScript(packageJsonText, script) {
   const at = packageJsonText.search(/"scripts"\s*:\s*\{/);
   if (at >= 0) {
     const open = packageJsonText.indexOf('{', at);
-    const indent = (packageJsonText.slice(open + 1).match(/\n([ \t]+)"/) || [])[1] || '    ';
-    const empty = /^\s*\}/.test(packageJsonText.slice(open + 1));
-    return `${packageJsonText.slice(0, open + 1)}\n${indent}"test": ${JSON.stringify(script)}${empty ? '' : ','}${packageJsonText.slice(open + 1)}`;
+    const rest = packageJsonText.slice(open + 1);
+    const empty = /^\s*\}/.test(rest);
+    const indent = (rest.match(/^\r?\n([ \t]+)"/) || [])[1];
+    // Formatado (uma chave por linha): entra numa linha propria com o mesmo recuo. Compacto: entra na mesma linha.
+    const entry = `"test": ${JSON.stringify(script)}${empty ? '' : ','}`;
+    return `${packageJsonText.slice(0, open + 1)}${indent ? `\n${indent}${entry}` : entry}${rest}`;
   }
   pkg.scripts = { ...(pkg.scripts || {}), test: script };
   return `${JSON.stringify(pkg, null, 2)}\n`;
@@ -429,7 +432,8 @@ export function mergeResults(previous, next) {
 /** Resumo curto de uma verificacao para a conversa (ultimas linhas da saida). */
 export function checkSummary(result, lines = 12) {
   const excerpt = result.passed || result.skipped ? '' : String(result.output || '').split('\n').filter(l => l.trim()).slice(-lines).join('\n').slice(-1500);
-  return { id: result.id, command: result.command, passed: result.passed, skipped: Boolean(result.skipped), exitCode: result.exitCode, excerpt };
+  return { id: result.id, command: result.command, passed: result.passed, skipped: Boolean(result.skipped), exitCode: result.exitCode, excerpt,
+    ...(result.environment ? { environment: result.environment } : {}) };
 }
 
 /** Caminhos de arquivos do projeto citados em mensagens de erro. */
@@ -595,13 +599,47 @@ export const SPECIALISTS = Object.freeze([
 ]);
 
 /** Junta os achados dos especialistas: tira duplicados (mesmo arquivo e titulo parecido) e renumera. */
-export function mergeSpecialistFindings(lists, max = 30) {
+// Falha que vem do ambiente do executor (servico/rede que nao existe la), nao de defeito no codigo.
+const ENV_FAILURE = /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|EHOSTUNREACH)\b|getaddrinfo|password authentication failed|database "[^"]+" does not exist|Could not load the default credentials|\bfetch failed\b/i;
+
+/**
+ * Testes que falharam e o motivo de cada um, lendo a saida do executor de testes
+ * (node --test em TAP ou spec, vitest, jest). env = falhou so por ambiente.
+ */
+export function failingTests(output) {
+  const lines = String(output || '').replace(/\x1b\[[0-9;]*m/g, '').split('\n');
+  const start = /^\s*(?:not ok \d+ - (.+?)(?:\s+#\s.*)?|[✖×✕]\s+(.+?)(?:\s+\(?[\d.]+\s*m?s\)?)?)\s*$/;
+  const boundary = /^\s*(?:# Subtest:|ok \d+ |not ok \d+ |1\.\.\d+|[✖✔×✕✓]\s|test at |#\s(?:tests|pass|fail)\b)/;
+  const byName = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(start);
+    if (!m) continue;
+    const name = (m[1] || m[2] || '').trim();
+    if (!name || /^failing tests:?$/i.test(name)) continue;
+    let block = '';
+    for (let k = i + 1; k < lines.length && !boundary.test(lines[k]); k++) block += `${lines[k]}\n`;
+    byName.set(name, (byName.get(name) || false) || ENV_FAILURE.test(block));
+  }
+  return [...byName].map(([name, env]) => ({ name, env }));
+}
+
+/** Se TODOS os testes que falham falham so por ambiente, devolve os nomes; senao null. */
+export function environmentOnlyFailures(output) {
+  const failed = failingTests(output);
+  return failed.length && failed.every(t => t.env) ? new Set(failed.map(t => t.name)) : null;
+}
+
+export function mergeSpecialistFindings(lists, max = 30, drop = () => false) {
   const order = { critica: 0, alta: 1, media: 2, baixa: 3 };
   const key = f => `${f.file || '-'}|${String(f.title).toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 40)}`;
   const seen = new Map();
+  const atLine = new Map(); // mesmo arquivo e mesma linha = mesmo problema visto por especialistas diferentes
   for (const { specialist, findings } of lists) {
     for (const f of findings) {
-      const k = key(f);
+      if (drop(f)) continue;
+      const lineKey = f.file && Number(f.line) > 0 ? `${f.file}|${f.line}` : null;
+      const k = (lineKey && atLine.get(lineKey)) || key(f);
+      if (lineKey && !atLine.has(lineKey)) atLine.set(lineKey, k);
       const prev = seen.get(k);
       if (!prev || order[f.severity] < order[prev.severity]) seen.set(k, { ...f, specialist: prev?.specialist || specialist });
     }
@@ -610,7 +648,7 @@ export function mergeSpecialistFindings(lists, max = 30) {
     .map((f, i) => ({ ...f, id: `A${String(i + 1).padStart(2, '0')}` }));
 }
 
-async function requestSpecialistFindings({ deps, model, known, files, root, diagnosticPaths, base }) {
+async function requestSpecialistFindings({ deps, model, known, files, root, diagnosticPaths, base, drop }) {
   const lists = []; const failures = []; const summaries = [];
   for (const specialist of SPECIALISTS) {
     const priority = new Set([...diagnosticPaths, ...files.map(f => f.path).filter(p => specialist.pattern.test(p))]);
@@ -627,7 +665,7 @@ async function requestSpecialistFindings({ deps, model, known, files, root, diag
     }
   }
   if (!lists.length) throw new Error(`findings_failed:todos os especialistas falharam — ${failures.join('; ')}`);
-  const findings = mergeSpecialistFindings(lists);
+  const findings = mergeSpecialistFindings(lists, 30, drop);
   const specialists = SPECIALISTS.map(s => ({ id: s.id, label: s.label, ok: lists.some(l => l.specialist === s.id), count: findings.filter(f => f.specialist === s.id).length }));
   const summary = [summaries.slice(0, 3).join(' '), failures.length ? `Especialistas que não responderam: ${failures.join('; ')}.` : ''].filter(Boolean).join(' ').slice(0, 2000);
   return { summary, findings, specialists };
@@ -807,8 +845,15 @@ export async function runExternalAudit(request, deps) {
 
     // 2. Verificacoes antes de mexer
     const before = await runAllChecks(runner, root, plan, { cleanup });
-    const failingBefore = before.filter(r => !r.passed && !r.skipped);
-    emit({ type: 'checks_before', checks: before.map(r => checkSummary(r)) });
+    // Testes que falham so porque o executor nao tem um servico (ex.: banco PostgreSQL): nao sao defeito,
+    // nao se "corrige" mexendo no teste; segue com os outros e compara teste a teste.
+    const testBefore = before.find(r => r.id === 'test');
+    const envTests = testBefore && !testBefore.passed && !testBefore.skipped ? environmentOnlyFailures(testBefore.scan || testBefore.output) : null;
+    const testPasses = r => Boolean(r && !r.skipped && (r.passed || (envTests && r.id === 'test'
+      && (() => { const now = failingTests(r.scan || r.output); return now.length > 0 && now.every(t => t.env && envTests.has(t.name)); })())));
+    const failingBefore = before.filter(r => !r.passed && !r.skipped && !(r.id === 'test' && envTests));
+    if (envTests) notes.push(`Teste(s) que só falham por falta de um serviço no executor (ex.: banco de dados), não por defeito: ${[...envTests].slice(0, 5).join('; ')}. Não mexi neles; segui com os outros testes e comparei teste a teste. Para rodarem no CI, o projeto precisa do serviço (ou de um banco de teste).`);
+    emit({ type: 'checks_before', checks: before.map(r => checkSummary(r.id === 'test' && envTests ? { ...r, environment: [...envTests].slice(0, 3) } : r)), environmentTests: envTests ? [...envTests] : [] });
 
     // Teste no navegador de verdade (antes de mexer): vira a referencia para comparar depois.
     const browse = async () => {
@@ -840,8 +885,12 @@ export async function runExternalAudit(request, deps) {
         project: { source: sourceLabel, kind: plan.kind, notes: plan.notes },
         inventory: files.slice(0, AUDIT_LIMITS.inventoryPaths).map(f => f.path),
         inventoryTruncated: files.length > AUDIT_LIMITS.inventoryPaths,
-        checks: before.map(({ id, command, exitCode, passed, skipped, output }) => ({ id, command, exitCode, passed, skipped: Boolean(skipped), output: passed ? '' : output })),
+        checks: before.map(({ id, command, exitCode, passed, skipped, output }) => ({ id, command, exitCode, passed, skipped: Boolean(skipped), output: passed ? '' : output,
+          ...(id === 'test' && envTests ? { falhaDeAmbiente: true, aviso: 'Estes testes falham so porque o executor da auditoria nao tem o servico (banco/rede). NAO e defeito do projeto: nao liste como achado.' } : {}) })),
       },
+      // Ja tratados pelo proprio executor: falha de ambiente e falta do script "test".
+      drop: f => (envTests && /(?:^|\/)tests?\//.test(String(f.file || '')) && /postgres|banco|database|ECONNREFUSED|conex/i.test(`${f.title} ${f.evidence || ''}`))
+        || (Boolean(plan.checks.find(c => c.inferred)) && f.file === 'package.json' && /script/i.test(f.title) && /\btest/i.test(f.title)),
     });
     emit({ type: 'findings', summary: analysis.summary, findings: analysis.findings, specialists: analysis.specialists });
 
@@ -863,8 +912,10 @@ export async function runExternalAudit(request, deps) {
       else await writeProjectFile(root, p, original, fileOwnership);
       changed.delete(p);
     };
-    const recheck = async (withInstall = false) => (verified ? mergeResults(before, await runAllChecks(runner, root, plan, { withInstall, cleanup })) : []);
-    const regressed = checks => checks.filter(r => !r.passed && !r.skipped && before.find(b => b.id === r.id)?.passed);
+    // Teste que so falha por ambiente aparece como tal na conversa (e nao como "falhou").
+    const markEnvironment = checks => checks.map(r => (r.id === 'test' && !r.passed && !r.skipped && testPasses(r) ? { ...r, environment: [...envTests].slice(0, 3) } : r));
+    const recheck = async (withInstall = false) => (verified ? markEnvironment(mergeResults(before, await runAllChecks(runner, root, plan, { withInstall, cleanup }))) : []);
+    const regressed = checks => checks.filter(r => !r.passed && !r.skipped && (before.find(b => b.id === r.id)?.passed || (r.id === 'test' && envTests && !testPasses(r))));
     const sourcesOf = async paths => (await Promise.all(paths.map(async p => ({ path: p, content: await readProjectText(root, p, 1_000_000) })))).filter(f => f.content !== null);
     const editable = p => p && !LOCKFILE.test(p) && !p.startsWith('.github/') && TEXT_EXT.test(p);
 
@@ -872,7 +923,7 @@ export async function runExternalAudit(request, deps) {
     if (verified && failingBefore.length) {
       let feedback = null;
       for (let round = 1; round <= 2; round++) {
-        const failing = current.filter(r => !r.passed && !r.skipped);
+        const failing = current.filter(r => !r.passed && !r.skipped && !(r.id === 'test' && testPasses(r)));
         if (!failing.length) break;
         const allowedList = [...new Set([...failing.flatMap(r => pathsFromDiagnostics(r.output, known)), ...(plan.invalidPackageJson ? ['package.json'] : [])])].filter(editable).slice(0, AUDIT_LIMITS.filesPerRound);
         if (!allowedList.length) { rounds.push({ round, accepted: false, files: [], message: 'o erro não aponta um arquivo do projeto para corrigir com segurança' }); emit({ type: 'round', ...rounds.at(-1) }); break; }
@@ -888,7 +939,7 @@ export async function runExternalAudit(request, deps) {
         const touched = [];
         for (const f of edits) { const p = safeProjectPath(f.path); await writeTracked(p, f.content); touched.push(p); }
         const merged = await recheck(touched.includes('package.json'));
-        const stillFailing = merged.filter(r => !r.passed && !r.skipped).length;
+        const stillFailing = merged.filter(r => !r.passed && !r.skipped && !(r.id === 'test' && testPasses(r))).length;
         const browserNew = regressed(merged).length || stillFailing >= failing.length ? [] : await browserRegression(merged);
         if (regressed(merged).length || stillFailing >= failing.length || browserNew.length) {
           if (browserNew.length) feedback = [{ id: 'navegador', output: browserNew.map(e => `${e.path}: ${e.error}`).join('\n') }];
@@ -913,7 +964,7 @@ export async function runExternalAudit(request, deps) {
       undecided.push({ ...pick(f), reason });
     }
     const testCheck = plan.checks.find(c => c.id === 'test');
-    const testsGreen = current.find(r => r.id === 'test')?.passed;
+    const testsGreen = testPasses(current.find(r => r.id === 'test'));
     const pkgOriginal = await readProjectText(root, 'package.json');
     const testScript = (() => { try { return JSON.parse(pkgOriginal || '{}')?.scripts?.test || ''; } catch { return ''; } })() || testCheck?.script || '';
     const convention = testConvention(files, testScript);
@@ -1044,7 +1095,7 @@ export async function runExternalAudit(request, deps) {
         let merged = current;
         if (changedSource) {
           merged = await recheck(false);
-          const testOk = merged.find(r => r.id === 'test')?.passed;
+          const testOk = testPasses(merged.find(r => r.id === 'test'));
           const browserNew = testOk && !regressed(merged).length ? await browserRegression(merged) : [];
           const testRun = merged.find(r => r.id === 'test');
           const runsProof = testRuns(testRun?.scan || testRun?.output || '', [testPath, lockFiles.get(f.id)].filter(Boolean), f.id, files.map(x => x.path));
