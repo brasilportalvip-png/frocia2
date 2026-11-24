@@ -453,6 +453,27 @@ export class GithubAutomationService {
     }));
   }
 
+  /** Primeiro passo que falhou numa execução de workflow (nome do job e do passo), para explicar no chat. */
+  static async workflowRunFailedStep(runId: number): Promise<{ job: string; step: string | null; url: string } | null> {
+    if (!Number.isSafeInteger(runId) || runId <= 0) return null;
+    const owner = (process.env.GITHUB_OWNER || 'brasilportalvip-png').trim();
+    const repo = (process.env.GITHUB_REPO || 'frocia2').trim();
+    const token = await this.resolveAccessToken(owner, repo);
+    const response = await this.githubFetch(
+      `${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/jobs?per_page=10`,
+      { headers: this.getHeaders(token) },
+      15_000
+    );
+    if (!response.ok) return null;
+    const data = await response.json() as { jobs?: Array<Record<string, any>> };
+    for (const job of data.jobs || []) {
+      if (job.conclusion !== 'failure' && job.conclusion !== 'cancelled' && job.conclusion !== 'timed_out') continue;
+      const step = (Array.isArray(job.steps) ? job.steps : []).find((s: any) => ['failure', 'cancelled', 'timed_out'].includes(s?.conclusion));
+      return { job: String(job.name || ''), step: step ? String(step.name || '') : null, url: String(job.html_url || '') };
+    }
+    return null;
+  }
+
   /** Dispara um workflow com workflow_dispatch (ex.: rodar o CI da main a pedido do administrador). */
   static async dispatchWorkflow(workflowFile: string, ref = 'main'): Promise<{ success: boolean; message: string }> {
     if (!/^[A-Za-z0-9._-]{1,100}\.ya?ml$/.test(workflowFile) || !/^[A-Za-z0-9._/-]{1,200}$/.test(ref)) {

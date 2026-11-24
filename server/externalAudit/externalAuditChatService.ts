@@ -14,6 +14,7 @@ import {
   auditRequestUrls,
   githubUrlsIn,
   isAuditFollowUp,
+  isAuditWaitingTalk,
   isAuditStatusQuestion,
   isMergeOkCommand,
   isOpenPullRequestCommand,
@@ -28,14 +29,15 @@ import { formatAuditStarted } from './externalAuditMessages.js';
  */
 export async function externalAuditReply(service: ExternalAuditService, params: {
   role?: string; uid: string; tenantId: string; conversationId?: string | null; prompt: string; hasAttachments: boolean;
-}): Promise<string | null> {
+}, actions: ActionsLookup = async () => null): Promise<string | null> {
   if (params.role !== 'admin' || !params.conversationId || params.hasAttachments) return null;
   const prompt = params.prompt.trim();
   const conversationId = params.conversationId;
   const urls = githubUrlsIn(prompt);
   // Sem nenhum sinal de auditoria, nem consulta o banco: a mensagem segue para o chat normal.
   const followUp = isAuditFollowUp(prompt);
-  if (!urls.length && !followUp && !isMergeOkCommand(prompt) && !isOpenPullRequestCommand(prompt) && !isAuditStatusQuestion(prompt) &&
+  const waitingTalk = !urls.length && isAuditWaitingTalk(prompt);
+  if (!urls.length && !followUp && !waitingTalk && !isMergeOkCommand(prompt) && !isOpenPullRequestCommand(prompt) && !isAuditStatusQuestion(prompt) &&
       !(auditRequestUrls(prompt) && isZipAuditRequest(prompt))) return null;
   const audits = () => service.forConversation(params.uid, conversationId);
 
@@ -62,17 +64,17 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   }
 
   // "ok" / "e aí?" enquanto a auditoria anda: responde o andamento real (o chat comum não sabe dele).
-  if (followUp) {
+  if (followUp || waitingTalk) {
     const active = (await audits()).find(a => a.status === 'queued' || a.status === 'running');
-    if (!active) return null;
-    return auditProgressText(active, service.now());
+    if (active) return auditProgressReport(active, service.now(), actions);
+    if (followUp) return null;
   }
 
   // "como está a auditoria?"
   if (isAuditStatusQuestion(prompt)) {
     const latest = (await audits())[0];
     if (!latest) return null;
-    if (latest.status === 'queued' || latest.status === 'running') return auditProgressText(latest, service.now());
+    if (latest.status === 'queued' || latest.status === 'running') return auditProgressReport(latest, service.now(), actions);
     if (latest.status === 'failed') return `A auditoria de **${latest.label}** parou: ${latest.error || 'erro no executor'}. Mande o pedido de novo para eu refazer.`;
     return latest.pr?.url
       ? `A auditoria de **${latest.label}** terminou. Pull Request: ${latest.pr.url}${latest.merge?.status === 'merged' ? ' (já mesclado ✅)' : ' — falta o seu Merge.'}`
@@ -117,6 +119,38 @@ export function auditProgressText(audit: ExternalAuditDoc, now: number): string 
     'as próximas etapas aparecem aqui sozinhas. Instalar, testar e corrigir um projeto inteiro costuma levar de 10 a 40 minutos.';
 }
 
+export interface ActionsRun { id: number; status: string; conclusion: string | null; event: string; createdAt: string; url: string; failedStep?: string | null }
+/** Execuções recentes do workflow da auditoria (null quando o site não consegue consultar o GitHub). */
+export type ActionsLookup = () => Promise<ActionsRun[] | null>;
+
+function describeRun(run: ActionsRun): string {
+  const when = new Date(run.createdAt).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' });
+  const origin = run.event === 'schedule' ? 'automática' : run.event === 'workflow_dispatch' ? 'acionada pelo site' : run.event;
+  const state = run.status !== 'completed'
+    ? (run.status === 'in_progress' ? '⏳ rodando agora' : '🕒 esperando para começar')
+    : run.conclusion === 'success' ? '✅ terminou sem erro'
+      : `❌ ${run.conclusion === 'cancelled' ? 'cancelada' : 'falhou'}${run.failedStep ? ` no passo "${run.failedStep}"` : ''}`;
+  return `- ${when} · ${origin} · ${state} — ${run.url}`;
+}
+
+/** Andamento real + o que o GitHub Actions está fazendo de fato (quando ainda não começou). */
+export async function auditProgressReport(audit: ExternalAuditDoc, now: number, actions: ActionsLookup): Promise<string> {
+  const base = auditProgressText(audit, now);
+  if (audit.status !== 'queued') return base;
+  let runs: ActionsRun[] | null = null;
+  try { runs = await actions(); } catch { runs = null; }
+  if (!runs) return `${base}\n\nNão consegui consultar o GitHub Actions daqui para ver por que ainda não começou.`;
+  if (!runs.length) return `${base}\n\nO GitHub Actions não tem nenhuma execução do workflow de auditoria: o disparo não chegou lá.`;
+  const lines = runs.slice(0, 3).map(describeRun);
+  const latest = runs[0];
+  const verdict = latest.status !== 'completed'
+    ? 'Tem execução em andamento ou esperando: assim que ela pegar o pedido, eu escrevo aqui.'
+    : latest.conclusion === 'success'
+      ? 'A última execução terminou sem pegar este pedido; a próxima automática deve pegar.'
+      : `A última execução falhou${latest.failedStep ? ` no passo "${latest.failedStep}"` : ''} antes de começar a auditoria. Esse é o problema a corrigir: abra o link e mande o texto do passo vermelho para o Claude.`;
+  return `${base}\n\n**No GitHub Actions agora:**\n${lines.join('\n')}\n\n${verdict}`;
+}
+
 let shared: ExternalAuditService | null = null;
 export function externalAuditService(): ExternalAuditService {
   if (!isFirebaseAdminConfigured()) throw new ExternalAuditError('database_unavailable', 'Banco de dados indisponível no servidor.', 503);
@@ -128,6 +162,22 @@ export function externalAuditService(): ExternalAuditService {
   return shared;
 }
 
+/** Consulta real do workflow da auditoria no GitHub (com o passo que falhou, se falhou). */
+export const githubActionsRuns: ActionsLookup = async () => {
+  try {
+    const runs = await GithubAutomationService.latestWorkflowRuns(EXTERNAL_AUDIT_WORKFLOW, process.env.GITHUB_BASE_BRANCH || 'main', 3);
+    for (const run of runs) {
+      if (run.status === 'completed' && run.conclusion !== 'success') {
+        const failed = await GithubAutomationService.workflowRunFailedStep(run.id).catch(() => null);
+        (run as ActionsRun).failedStep = failed?.step || null;
+      }
+    }
+    return runs;
+  } catch {
+    return null;
+  }
+};
+
 /** Ponto de entrada usado pelo chat (mesmo formato das respostas operacionais). */
 export class ExternalAuditChatService {
   static async respond(params: ExecutionParams) {
@@ -138,7 +188,7 @@ export class ExternalAuditChatService {
     try {
       service = externalAuditService();
       text = await externalAuditReply(service, { role: params.trustedUserRole, uid: params.userId, tenantId,
-        conversationId: params.conversationId, prompt: params.prompt, hasAttachments: Boolean(params.attachments?.length) });
+        conversationId: params.conversationId, prompt: params.prompt, hasAttachments: Boolean(params.attachments?.length) }, githubActionsRuns);
     } catch (error) {
       const asked = Boolean(auditRequestUrls(params.prompt)) || isMergeOkCommand(params.prompt) || isOpenPullRequestCommand(params.prompt) || isAuditStatusQuestion(params.prompt);
       // Um link do GitHub sem pedido de auditoria segue para o chat normal mesmo se a consulta falhar.

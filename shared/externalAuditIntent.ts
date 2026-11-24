@@ -66,3 +66,11 @@ export function isAuditFollowUp(text: string): boolean {
   const normalized = normalize(text || '');
   return normalized.split(/\s+/).length <= 5 && FOLLOW_UP.test(normalized);
 }
+
+const WAITING_TALK = /\b(?:auditoria|executor|actions|esperando|espera|aguard\w*|demor\w*|travou|travada|parou|parada|nada|cade|minutos?|horas?|ainda|status|andamento|comecou|comecar|rodando|fila|pipeline|esteira|funcionou|funciona|resultado)\b/;
+
+/** Conversa sobre a espera ("já faz 20 minutos", "travou?") — só vale quando há auditoria andando. */
+export function isAuditWaitingTalk(text: string): boolean {
+  const normalized = normalize(text || '');
+  return normalized.split(/\s+/).length <= 30 && WAITING_TALK.test(normalized);
+}
