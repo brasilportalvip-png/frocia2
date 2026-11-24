@@ -12,9 +12,13 @@ const mockSite: GeneratedSite = {
   id: 'site-123',
   title: 'Meu Incrível Projeto 2025!',
   html: '<!DOCTYPE html><html><body><h1>Teste</h1></body></html>',
-  css: '',
-  js: '',
-  previewUrl: '',
+  description: 'Descrição',
+  prompt: 'Prompt',
+  category: 'Landing',
+  colorPalette: 'escuro',
+  tone: 'neutro',
+  createdAt: 0,
+  updatedAt: 0,
 };
 
 beforeEach(() => {

@@ -22,7 +22,10 @@ describe('AvatarUploadModal - Caracterização / Trava', () => {
     name: 'Carlos Silva',
     email: 'carlos@example.com',
     role: 'user',
-    credits: 100,
+    plan: 'Teste',
+    creditsRemaining: 100,
+    creditsMax: 100,
+    isAuthenticated: true,
     avatarUrl: 'https://example.com/initial-avatar.jpg',
   };
 

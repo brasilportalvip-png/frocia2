@@ -32,8 +32,11 @@ const mockUser: UserProfile = {
   name: 'Test User',
   email: 'test@example.com',
   avatarUrl: 'https://example.com/avatar.png',
-  plan: 'free',
-  createdAt: new Date().toISOString(),
+  role: 'user',
+  plan: 'Teste',
+  creditsRemaining: 100,
+  creditsMax: 100,
+  isAuthenticated: true,
 };
 
 describe('A08: Modal de avatar sem role dialog e botão de fechar sem aria-label', () => {

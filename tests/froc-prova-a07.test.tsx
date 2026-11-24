@@ -3,6 +3,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ExportModal } from '../src/components/ExportModal';
+import type { GeneratedSite } from '../src/types';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -21,9 +22,17 @@ afterEach(async () => {
 
 describe('A07: Modal de exportação acessibilidade', () => {
   it('A07: deve possuir role="dialog", aria-modal="true" e botão fechar com rótulo acessível', async () => {
-    const dummySite = {
+    const dummySite: GeneratedSite = {
+      id: 'site-1',
       title: 'Projeto Teste',
       html: '<h1>Teste</h1>',
+      description: 'Descrição',
+      prompt: 'Prompt',
+      category: 'Landing',
+      colorPalette: 'escuro',
+      tone: 'neutro',
+      createdAt: 0,
+      updatedAt: 0,
     };
 
     await act(async () => {
