@@ -199,6 +199,25 @@ describe('auditoria externa: IA de achados resiliente', () => {
     expect(switched).toEqual(['gemini-a']);
   });
 
+  it('HTTP 400 do Gemini: mostra a mensagem dele e tenta formas mais simples do pedido', async () => {
+    const configs: any[] = [];
+    const reject = () => { const e: any = new Error('{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \\"enum\\"","status":"INVALID_ARGUMENT"}}'); e.status = 400; throw e; };
+    const answers = [reject, reject, () => ok];
+    const result = await requestFindings({
+      generateContent: async (req: any) => { configs.push(req.config); return answers[configs.length - 1](); },
+      model: 'gemini-3.8-flash', input, known, wait: async () => undefined, onDiagnostic: () => undefined,
+    });
+    expect(result.findings).toHaveLength(1);
+    expect(Boolean(configs[0].responseJsonSchema)).toBe(true);
+    expect(Boolean(configs[1].responseJsonSchema)).toBe(false);
+    expect(configs[1].systemInstruction).toContain('Formato exato');
+    expect(Boolean(configs[2].thinkingConfig)).toBe(false);
+    expect(configs[2].maxOutputTokens).toBe(32768);
+    let error: any;
+    try { await requestFindings({ generateContent: async () => reject(), model: 'm', input, known, wait: async () => undefined }); } catch (e) { error = e; }
+    expect(error.reasons[0]).toBe('1) Gemini recusou o pedido (HTTP 400: Invalid JSON payload received. Unknown name "enum")');
+  });
+
   it('se todas falharem, a conversa recebe o motivo de cada tentativa', async () => {
     const fail = async () => { const e: any = new Error('quota'); e.status = 429; throw e; };
     let error: any;
