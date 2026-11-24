@@ -19,6 +19,7 @@ export const API_ROUTE_FILES: ReadonlyArray<readonly [string, string]> = [
   ['/api/admin/observability', 'server/routes/observabilityRoutes.ts'],
   ['/api/admin/self-evolution', 'server/routes/selfEvolutionRoutes.ts'],
   ['/api/admin/feature-flags', 'server/routes/featureFlagRoutes.ts'],
+  ['/api/admin/external-audits', 'server/routes/externalAuditRoutes.ts'],
   ['/api/admin/disaster-recovery', 'server/routes/portableRecoveryRoutes.ts'],
   ['/api/admin/releases', 'server/routes/releaseGovernanceRoutes.ts'],
   ['/api/admin/security/incidents', 'server/routes/securityIncidentRoutes.ts'],
