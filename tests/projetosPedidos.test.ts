@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createZip, runExternalAudit, validateAuditRequest } from '../worker/external-audit.mjs';
+import { createZip, parseTextSwap as workerParseTextSwap, runExternalAudit, validateAuditRequest } from '../worker/external-audit.mjs';
 import { run } from '../worker/sandbox-process.mjs';
 import { ExternalAuditService, type DbLike } from '../server/externalAudit/externalAuditService.js';
 import { externalAuditReply, projectConversationReply, setWriteCredentialConfigured } from '../server/externalAudit/externalAuditChatService.js';
@@ -14,6 +14,8 @@ import { ExternalAuditRunner } from '../server/externalAudit/externalAuditRunner
 import { downloadRepositoryZip } from '../server/externalAudit/githubPullRequest.js';
 import { createHmac } from 'node:crypto';
 import { formatAuditEvent, formatAuditFinished } from '../server/externalAudit/externalAuditMessages.js';
+import { parseTextSwap } from '../shared/projectIntent.js';
+import { formatChangeReady } from '../server/externalAudit/externalAuditMessages.js';
 import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, parseProjectCommand, type ProjectRef } from '../shared/projectIntent.js';
 import { isAuditConversationMessage } from '../shared/externalAuditIntent.js';
 import type { GithubApi } from '../server/externalAudit/githubPullRequest.js';
@@ -165,19 +167,18 @@ describe('Projetos do dono: pela conversa', () => {
   it('pedido específico: pergunta antes, só começa com "pode começar" e vai para a fila com o pedido', async () => {
     const { service, rows, dispatches } = makeService();
     const reply = await ask(service, 'No Froc Rota, adicione a wemobi (Awin 41828) como parceira de ônibus');
-    expect(reply).toMatch(/Entendi o pedido para \*\*Froc Rota Turismo\*\* \(`brasilportalvip-png\/Froc-Rota-Turismo`\)/);
-    expect(reply).toMatch(/responda \*\*"pode começar"\*\*/);
+    expect(reply).toMatch(/^\*\*Froc Rota Turismo:\*\* \n> No Froc Rota, adicione a wemobi/);
+    expect(reply).toMatch(/Leva de 20 a 90 minutos\. Responda \*\*"pode começar"\*\*/);
     expect(rows.get('external_audits')?.size || 0).toBe(0);
     expect(dispatches()).toBe(0);
     const started = await ask(service, 'pode começar');
-    expect(started).toMatch(/Vou fazer o pedido em \*\*Froc Rota Turismo\*\*/);
-    expect(started).toMatch(/> No Froc Rota, adicione a wemobi \(Awin 41828\) como parceira de ônibus/);
+    expect(started).toBe('⏳ Fazendo em **Froc Rota Turismo**. Te aviso aqui quando o Pull Request estiver pronto para o Merge.');
     const [doc] = [...rows.get('external_audits')!.values()];
     expect(doc.change).toEqual({ instruction: 'No Froc Rota, adicione a wemobi (Awin 41828) como parceira de ônibus', projectName: 'Froc Rota Turismo' });
     expect(doc.source).toMatchObject({ type: 'github', owner: 'brasilportalvip-png', repo: 'Froc-Rota-Turismo' });
     expect(dispatches()).toBe(1);
     // O pedido foi usado: "pode começar" de novo só conta o andamento, não cria outro.
-    expect(await ask(service, 'pode começar')).not.toMatch(/Vou fazer o pedido/);
+    expect(await ask(service, 'pode começar')).not.toMatch(/Fazendo em/);
     expect(rows.get('external_audits')!.size).toBe(1);
   });
 
@@ -208,7 +209,7 @@ describe('Projetos do dono: pela conversa', () => {
   it('servidor sem credencial própria do GitHub (ela fica no executor): não bloqueia o pedido à toa', async () => {
     setWriteCredentialConfigured(() => false);
     const { service } = makeService(['Froc-Rota-Turismo']);
-    expect(await ask(service, 'no Froc Rota, adicione a wemobi como parceira de ônibus')).toMatch(/Entendi o pedido/);
+    expect(await ask(service, 'no Froc Rota, adicione a wemobi como parceira de ônibus')).toMatch(/Responda \*\*"pode começar"\*\*/);
     const sites = (async () => new Response('ok', { status: 200 })) as unknown as typeof fetch;
     expect(await projectConversationReply(service, { uid: 'admin1', tenantId: 't1', conversationId: 'conv1', prompt: 'teste de prontidão' }, sites))
       .toMatch(/⚠️ \*\*Froc Rota Turismo\*\* — repositório cadastrado; não consigo conferir daqui/);
@@ -228,7 +229,7 @@ describe('Projetos do dono: pela conversa', () => {
 
   it('pedido com link de um repositório fora da lista também vale', async () => {
     const { service } = makeService();
-    expect(await ask(service, 'adicione um rodapé com o CNPJ em https://github.com/dono/loja-nova')).toMatch(/Entendi o pedido para \*\*loja-nova\*\* \(`dono\/loja-nova`\)/);
+    expect(await ask(service, 'adicione um rodapé com o CNPJ em https://github.com/dono/loja-nova')).toMatch(/^\*\*loja-nova:\*\* \n> adicione um rodapé/);
   });
 
   it('não atrapalha a auditoria completa nem a conversa comum', async () => {
@@ -561,5 +562,133 @@ describe('Repositório privado: baixado com a credencial do Froc IA e entregue a
     const saved = [...rows.get('external_audits')!.values()][0];
     expect(saved.result.baseSha).toBe('c'.repeat(40));
     expect(github.calls.some(c => c.method === 'POST' && c.path.endsWith('/pulls'))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------- pedido simples: rápido e curto
+describe('Pedido simples de texto: rápido, sem IA, e só 2 mensagens na conversa', () => {
+  const pedido = 'no Froc Rota Turismo, troque o texto "Prefere ir de ônibus?" por "Prefere viajar de ônibus?"';
+
+  it('reconhece a troca de texto (servidor e executor com a mesma regra)', () => {
+    const quick = [
+      [pedido, { from: 'Prefere ir de ônibus?', to: 'Prefere viajar de ônibus?' }],
+      ['troque "R$ 49" por "R$ 59".', { from: 'R$ 49', to: 'R$ 59' }],
+      ['No Portal Vip, mude o telefone “(11) 9999-0000” para “(11) 98888-1111”', { from: '(11) 9999-0000', to: '(11) 98888-1111' }],
+      ['substitua "Contato" por "Fale conosco"', { from: 'Contato', to: 'Fale conosco' }],
+    ] as const;
+    for (const [text, expected] of quick) {
+      expect(parseTextSwap(text)).toEqual(expected);
+      expect(workerParseTextSwap(text)).toEqual(expected);
+    }
+    for (const text of [
+      'troque "A" por "B" e adicione um botão de WhatsApp', // mais de uma coisa: caminho completo
+      'adicione a wemobi como parceira de ônibus',
+      'troque o texto do botão por algo mais chamativo', // sem os textos exatos
+      'troque "A" por "A"',
+    ]) {
+      expect(parseTextSwap(text)).toBeNull();
+      expect(workerParseTextSwap(text)).toBeNull();
+    }
+  });
+
+  it('confirmação curta, e "pode começar" responde numa linha', async () => {
+    const { service } = makeService();
+    const reply = await ask(service, pedido);
+    expect(reply).toBe('**Froc Rota Turismo:** trocar **"Prefere ir de ônibus?"** por **"Prefere viajar de ônibus?"**\n\nLeva poucos minutos. Responda **"pode começar"** (ou **"cancela o pedido"**).');
+    expect(await ask(service, 'pode começar')).toBe('⏳ Fazendo em **Froc Rota Turismo**. Te aviso aqui quando o Pull Request estiver pronto para o Merge.');
+  });
+
+  const site = (extra: Array<{ path: string; content: string }> = []) => createZip([
+    { path: 'rota/package.json', content: JSON.stringify({ name: 'rota', scripts: { test: 'vitest run', build: 'vite build' } }) },
+    { path: 'rota/package-lock.json', content: '{"lockfileVersion":3,"x":"Prefere ir de ônibus?"}' },
+    { path: 'rota/src/components/Viagem.tsx', content: '<h3>🚌 Prefere ir de ônibus?</h3>\n<p>Outro texto</p>\n' },
+    { path: 'rota/tests/viagem.test.tsx', content: "expect(screen.getByText('🚌 Prefere ir de ônibus?')).toBeTruthy();\n" },
+    { path: 'rota/src/outro.ts', content: 'export const x = 1;\n' },
+    ...extra,
+  ]);
+  function quickDeps(fail: { test?: 'sempre' | 'depois'; build?: 'depois' } = {}) {
+    const events: any[] = []; const calls: string[] = []; let gemini = 0;
+    const runner = async (command: string, args: string[], cwd: string) => {
+      const read = (p: string) => { try { return readFileSync(path.join(cwd, p), 'utf8'); } catch { return ''; } };
+      const result = (ok: boolean) => ({ exitCode: ok ? 0 : 1, stdout: Buffer.from(ok ? 'ok' : 'FAIL'), stderr: Buffer.from(''), startedAt: '', completedAt: '', durationMs: 1 });
+      const swapped = read('src/components/Viagem.tsx').includes('viajar');
+      calls.push(`${command} ${args.join(' ')}`);
+      if (args[1] === 'test') return result(!(fail.test === 'sempre' || (fail.test === 'depois' && swapped)));
+      if (args[1] === 'build') return result(!(fail.build === 'depois' && swapped));
+      return result(true);
+    };
+    return { events, calls, gemini: () => gemini, deps: { runner, emit: (e: any) => events.push(e), ownership: async () => undefined, fileOwnership: async () => undefined,
+      cleanup: async () => 0, wait: async () => undefined, model: 'gemini-test', browserCheck: async () => { throw new Error('não deveria abrir o navegador'); },
+      generateContent: async () => { gemini++; throw new Error('não deveria chamar a IA'); } } };
+  }
+  const quickRequest = (zip = site(), instruction = pedido) => ({ auditId: 'rapido1234', nonce: 'n'.repeat(24), change: { instruction },
+    source: { type: 'zip', zipBase64: zip.toString('base64'), fileName: 'Froc-Rota-Turismo.zip' } });
+
+  it('troca exata (mantém o 🚌), também no teste que confere o texto, nunca no lockfile; sem IA, sem navegador, roda tudo UMA vez', async () => {
+    const q = quickDeps();
+    const result: any = await runExternalAudit(quickRequest(), q.deps);
+    expect(result.quick).toBe(true);
+    expect(result.changedFiles.sort()).toEqual(['src/components/Viagem.tsx', 'tests/viagem.test.tsx']);
+    expect(result.files.find((f: any) => f.path === 'src/components/Viagem.tsx').content).toBe('<h3>🚌 Prefere viajar de ônibus?</h3>\n<p>Outro texto</p>\n');
+    expect(result.verified).toBe(true);
+    expect(q.gemini()).toBe(0);
+    expect(q.calls.filter(c => /^npm ci/.test(c))).toHaveLength(1);
+    expect(q.calls.filter(c => /\btest\b/.test(c))).toHaveLength(1);
+    expect(q.calls.filter(c => /build/.test(c))).toHaveLength(1);
+    expect(q.events.map(e => e.type)).toEqual(['source', 'quick_swap']);
+    expect(result.report).toMatch(/"Prefere ir de ônibus\?" → "Prefere viajar de ônibus\?"/);
+  });
+
+  it('teste que já falhava antes da troca não bloqueia (e fica anotado)', async () => {
+    const q = quickDeps({ test: 'sempre' });
+    const result: any = await runExternalAudit(quickRequest(), q.deps);
+    expect(result.changedFiles).toHaveLength(2);
+    expect(result.notes.join(' ')).toMatch(/Já falhava antes da troca/);
+  });
+
+  it('se a troca quebrar o build, não entrega nada', async () => {
+    const q = quickDeps({ build: 'depois' });
+    const result: any = await runExternalAudit(quickRequest(), q.deps);
+    expect(result.changedFiles).toEqual([]);
+    expect(result.undecided[0].reason).toMatch(/a troca fez falhar: build/);
+  });
+
+  it('texto que não existe no projeto: vai pelo caminho completo (não inventa)', async () => {
+    const q = quickDeps();
+    const result: any = await runExternalAudit(quickRequest(site(), 'troque "Texto que não existe" por "Outro"'), q.deps).catch(() => ({}));
+    expect(result.quick).toBeUndefined();
+    expect(q.gemini()).toBeGreaterThan(0); // tentou o caminho do engenheiro, sem trocar nada às cegas
+  });
+
+  it('fim do pedido: UMA mensagem com PR e CI; sem relatório por etapa', async () => {
+    const secret = 's'.repeat(40);
+    const sign = (raw: string) => `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+    const { service, rows } = makeService();
+    await ask(service, pedido);
+    await ask(service, 'pode começar');
+    const [doc] = [...rows.get('external_audits')!.values()];
+    const before = [...(rows.get('messages')?.values() ?? [])].length;
+    let nonce = ''; let polls = 0;
+    const events = [{ type: 'source', sourceLabel: 'x.zip', fileCount: 3, checks: ['npm test'] }, { type: 'quick_swap', accepted: true, files: ['a.tsx'], occurrences: 1 }];
+    const fetcher = (async (_url: string, init: any) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (body) nonce = body.nonce;
+      const payload = body || ++polls < 2 ? { status: 'running', jobId: 'job1', nonce, auditId: doc.id, events }
+        : { status: 'completed', nonce, auditId: doc.id, events, summary: 'ok', files: [{ path: 'src/components/Viagem.tsx', content: 'x' }], checksAfter: [], verified: true, report: 'r', commitMessage: 'feat' };
+      const raw = JSON.stringify(payload);
+      return new Response(raw, { status: 200, headers: { 'x-frocia-worker-signature': sign(raw) } });
+    }) as unknown as typeof fetch;
+    const runner = new ExternalAuditRunner({ service, workerUrl: 'http://w', workerToken: 't', signingSecret: secret, fetch: fetcher, sleep: async () => undefined, log: () => undefined, ciWaitMs: 0 });
+    await runner.drain(Date.now() + 60 * 60_000);
+    const fresh = [...(rows.get('messages')?.values() ?? [])].slice(before).filter((m: any) => m.role === 'assistant').map((m: any) => m.content);
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toMatch(/^✅ \*\*Pronto: PR #\d+\*\* — https:\/\/github\.com\//);
+    expect(fresh[0]).toMatch(/`src\/components\/Viagem\.tsx`/);
+    expect(fresh[0]).toMatch(/Pode dar \*\*Merge\*\* e me dizer \*\*"merge ok"\*\*/);
+  });
+
+  it('CI falhou: avisa para não dar Merge', () => {
+    expect(formatChangeReady({ label: 'x', prNumber: 5, prUrl: 'u', changedFiles: ['a'], ci: { failed: ['build'], timedOut: false, hasCi: true, previewUrl: null } }))
+      .toMatch(/CI falhou\*\* \(build\)\. \*\*Não dê Merge\.\*\*/);
   });
 });

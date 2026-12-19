@@ -823,6 +823,30 @@ async function git(runner, cwd, args, timeout = 120_000) {
  * Faz a auditoria inteira. `emit(event)` publica cada etapa concluida
  * (o Froc IA transforma em mensagens na conversa).
  */
+/**
+ * Pedido simples de troca de texto: troque "X" por "Y" (e nada mais no pedido).
+ * Devolve { from, to } ou null (pedido que precisa de engenheiro).
+ */
+export function parseTextSwap(instruction) {
+  const text = String(instruction || '').replace(/\s+/g, ' ').trim();
+  const m = text.match(/^(?:[^"“”]{0,80}?,\s*)?(?:por favor,?\s*)?(?:troque|troca|trocar|substitua|substituir|mude|mudar|altere|alterar|corrija|corrigir|edite|editar)\b(?:\s+(?:o|a|os|as)?\s*(?:texto|frase|título|titulo|palavra|nome|telefone|preço|preco|link|botão|botao))?\s*(?:de\s+)?["“]([^"“”]{1,300})["”]\s*(?:por|para|pra|->|→)\s*["“]([^"“”]{0,300})["”]\s*[.!]?$/i);
+  if (!m || m[1] === m[2]) return null;
+  return { from: m[1], to: m[2] };
+}
+
+const SWAP_SKIP_FILE = /(^|\/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|CHANGELOG\.md)$/i;
+
+/** Arquivos do projeto onde o texto aparece (só código e conteúdo; nunca lockfile/package.json). */
+export async function findTextOccurrences(root, files, needle) {
+  const hits = [];
+  for (const f of files) {
+    if (!TEXT_EXT.test(f.path) || SWAP_SKIP_FILE.test(f.path) || f.size > 2_000_000) continue;
+    const content = await readProjectText(root, f.path, 2_000_000);
+    if (content && content.includes(needle)) hits.push({ path: f.path, content, count: content.split(needle).length - 1 });
+  }
+  return hits;
+}
+
 export async function runExternalAudit(request, deps) {
   const runner = deps.runner || run;
   const ownership = deps.ownership || chownTree;
@@ -863,6 +887,15 @@ export async function runExternalAudit(request, deps) {
     const known = new Set(files.map(f => f.path));
     const plan = planChecks(files, await readProjectText(root, 'package.json'));
     emit({ type: 'source', sourceLabel, baseSha, defaultBranch, fileCount: files.length, kind: plan.kind, checks: [plan.install, ...plan.checks].filter(Boolean).map(c => c.display), notes: plan.notes });
+
+    // Pedido simples (trocar um texto): troca exata, sem IA, e confere instalação, testes e build uma vez.
+    const swap = request.change ? parseTextSwap(request.change.instruction) : null;
+    if (swap) {
+      const hits = await findTextOccurrences(root, files, swap.from);
+      if (!hits.length) notes.push(`Não achei o texto exato "${swap.from}" no projeto; fiz pelo caminho completo.`);
+      else if (hits.length > 15) notes.push(`O texto "${swap.from}" aparece em ${hits.length} arquivos; fiz pelo caminho completo para conferir cada um.`);
+      else return await runQuickSwap({ request, deps, runner, root, plan, cleanup, fileOwnership, emit, swap, hits, sourceLabel, baseSha, defaultBranch, notes });
+    }
 
     // 2. Verificacoes antes de mexer
     const before = await runAllChecks(runner, root, plan, { cleanup });
@@ -1326,6 +1359,48 @@ export async function runExternalAudit(request, deps) {
   } finally {
     await fs.rm(work, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+/** Caminho rápido da troca de texto: substitui, roda tudo uma vez; se algo falhar, compara com o original. */
+async function runQuickSwap({ request, runner, root, plan, cleanup, fileOwnership, emit, swap, hits, sourceLabel, baseSha, defaultBranch, notes }) {
+  const apply = async useNew => { for (const h of hits) await writeProjectFile(root, h.path, useNew ? h.content.split(swap.from).join(swap.to) : h.content, fileOwnership); };
+  await apply(true);
+  const total = hits.reduce((n, h) => n + h.count, 0);
+  const after = await runAllChecks(runner, root, plan, { cleanup });
+  const failing = r => !r.passed && !r.skipped;
+  const failingAfter = after.filter(failing).map(r => r.id);
+  let accepted = true; let reason = null;
+  if (failingAfter.length) {
+    // Algo falhou: confere se já falhava antes da troca (aí não é culpa da troca).
+    await apply(false);
+    const before = await runAllChecks(runner, root, plan, { withInstall: false, cleanup });
+    const failingBefore = new Set(before.filter(failing).map(r => r.id));
+    const broke = failingAfter.filter(id => id !== 'install' && !failingBefore.has(id));
+    if (failingAfter.includes('install')) { accepted = false; reason = 'a instalação do projeto falhou no executor, então não consegui conferir a troca'; }
+    else if (broke.length) { accepted = false; reason = `a troca fez falhar: ${broke.join(', ')}`; }
+    else { await apply(true); notes.push(`Já falhava antes da troca (não é culpa dela): ${failingAfter.join(', ')}.`); }
+  }
+  const files = accepted ? hits.map(h => ({ path: h.path, content: h.content.split(swap.from).join(swap.to) })) : [];
+  const changedFiles = files.map(f => f.path);
+  const checksAfter = accepted ? after.map(r => checkSummary(r)) : [];
+  emit({ type: 'quick_swap', accepted, files: hits.map(h => h.path), occurrences: total, reason });
+  const report = [
+    `## Pedido do dono`, request.change.instruction, '',
+    `Troca exata de texto: "${swap.from}" → "${swap.to}" (${total} ocorrência(s) em ${hits.length} arquivo(s)).`, '',
+    ...hits.map(h => `- \`${h.path}\`: ${h.count}x`), '',
+    '## Conferência', ...after.map(r => `- \`${r.command}\` — ${r.skipped ? 'não executado' : r.passed ? 'passou' : 'falhou'}`),
+    ...(notes.length ? ['', '## Observações', ...notes.map(n => `- ${n}`)] : []),
+  ].join('\n');
+  return {
+    status: 'completed', sourceLabel, summary: accepted ? `Troquei "${swap.from}" por "${swap.to}".` : `Não troquei: ${reason}.`,
+    findings: [], bySeverity: { critica: 0, alta: 0, media: 0, baixa: 0 },
+    checksBefore: [], checksAfter, rounds: [], changedFiles, files, baseSha, defaultBranch,
+    verified: accepted && Boolean(plan.install) && after.length > 0, quick: true,
+    proven: [], undecided: accepted ? [] : [{ id: 'PEDIDO', severity: 'media', title: 'troca de texto', file: null, line: null, reason }],
+    proofTests: [], lockTests: [], browser: { applicable: false, reason: 'troca simples de texto', pages: 0 },
+    commitMessage: `feat: pedido do dono pelo Froc IA - ${request.change.instruction.replace(/[^\p{L}\p{N} ,.()-]/gu, '').slice(0, 72)}`,
+    report, notes: [...(plan.notes || []), ...notes],
+  };
 }
 
 // ---------------------------------------------------------------------------

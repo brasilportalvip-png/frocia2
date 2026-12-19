@@ -6,7 +6,7 @@ import {
   type ExternalAuditDoc,
   type ExternalAuditService,
 } from './externalAuditService.js';
-import { formatAuditEvent, formatAuditFailed, formatAuditFinished, formatCiResult } from './externalAuditMessages.js';
+import { formatAuditEvent, formatAuditFailed, formatAuditFinished, formatChangeReady, formatCiResult } from './externalAuditMessages.js';
 
 /**
  * Lado do GitHub Actions: lê a fila `external_audits`, entrega cada pedido ao
@@ -104,7 +104,8 @@ export class ExternalAuditRunner {
   private async postEvents(doc: ExternalAuditDoc, events: unknown, posted: { count: number }) {
     const list = Array.isArray(events) ? events : [];
     while (posted.count < list.length) {
-      const text = formatAuditEvent(list[posted.count]);
+      // Pedido do dono: sem relatório por etapa; só o início e o fim aparecem na conversa.
+      const text = doc.change ? null : formatAuditEvent(list[posted.count]);
       posted.count++;
       if (text) await this.service.postMessage(doc, text);
       await this.service.ref(doc.id).update({ eventsPosted: posted.count, lease: { runId: doc.lease?.runId || 'runner', expires: this.service.now() + LEASE_MS } });
@@ -200,6 +201,12 @@ export class ExternalAuditRunner {
   /** Abre o PR, escreve a mensagem final e espera o CI. */
   private async finish(doc: ExternalAuditDoc, completed: ExternalAuditDoc, result: NonNullable<ExternalAuditDoc['result']>, payload: any, deadline: number) {
     const pr = result.changedFiles.length ? await this.service.openPullRequest(completed) : null;
+    if (doc.change && pr?.url) {
+      // Uma mensagem só, quando o PR já pode receber Merge.
+      this.log({ auditId: doc.id, status: 'completed', changedFiles: result.changedFiles.length, pr: pr.url });
+      await this.watchChecks({ ...completed, pr }, deadline, ci => formatChangeReady({ label: doc.label, prNumber: pr.number || null, prUrl: pr.url || null, changedFiles: result.changedFiles, ci }));
+      return;
+    }
     await this.service.postMessage(completed, formatAuditFinished({
       label: doc.label, change: doc.change?.instruction || null, prUrl: pr?.url || null, prNumber: pr?.number || null, changedFiles: result.changedFiles,
       verified: result.verified, checksAfter: result.checksAfter as any, findingsCount: result.findingsCount, prError: pr?.error,
@@ -226,7 +233,8 @@ export class ExternalAuditRunner {
   }
 
   /** Espera o CI e o preview do PR e conta na conversa se pode dar Merge. */
-  async watchChecks(doc: ExternalAuditDoc, deadline: number): Promise<void> {
+  async watchChecks(doc: ExternalAuditDoc, deadline: number,
+    custom?: (ci: { failed: string[]; timedOut: boolean; hasCi: boolean; previewUrl: string | null }) => string): Promise<void> {
     const limit = Math.min(this.service.now() + (this.deps.ciWaitMs ?? 20 * 60_000), deadline - 2 * 60_000);
     const startedAt = this.service.now();
     let last = null as Awaited<ReturnType<ExternalAuditService['pullRequestChecks']>>;
@@ -238,6 +246,11 @@ export class ExternalAuditRunner {
       const settled = last && ((!nothingYet && last.done) || (nothingYet && this.service.now() - startedAt >= 4 * 60_000) || last.failed.length > 0);
       if (settled || this.service.now() >= limit) break;
       await this.sleep(this.deps.ciPollMs ?? 30_000);
+    }
+    if (custom) {
+      const timedOut = Boolean(last && !last.done && !last.failed.length && (last.checks.length + last.statuses.length) > 0);
+      await this.say(doc, custom({ failed: last?.failed || [], timedOut: !last || timedOut, hasCi: Boolean(last && (last.checks.length + last.statuses.length)), previewUrl: last?.previewUrl || null }));
+      return;
     }
     if (!last) return;
     await this.say(doc, formatCiResult({ prNumber: doc.pr?.number || null, prUrl: doc.pr?.url || null, checks: last.checks, statuses: last.statuses,
