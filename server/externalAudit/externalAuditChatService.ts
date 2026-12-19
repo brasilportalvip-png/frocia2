@@ -22,7 +22,9 @@ import {
   parseRuleCommand,
   parseScheduleCommand,
 } from '../../shared/externalAuditIntent.js';
-import { formatAuditStarted } from './externalAuditMessages.js';
+import { formatAuditStarted, formatChangeStarted } from './externalAuditMessages.js';
+import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, parseProjectCommand, type ProjectRef } from '../../shared/projectIntent.js';
+import { formatLiveCheck, liveSiteCheck, ProjectRegistry } from './projectRegistry.js';
 
 /**
  * A auditoria de projetos externos acontece na conversa (somente administrador):
@@ -36,6 +38,10 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   const prompt = params.prompt.trim();
   const conversationId = params.conversationId;
   const urls = githubUrlsIn(prompt);
+
+  // Projetos do dono, pedido específico e conferência do site no ar.
+  const projectReply = await projectConversationReply(service, { uid: params.uid, tenantId: params.tenantId, conversationId, prompt }, fetchForLiveCheck);
+  if (projectReply) return projectReply;
   // Regras do dono por projeto: "regra do froc-x-uber: ...", "regras do froc-x-uber", "apague a regra 2 do froc-x-uber".
   const ruleCommand = parseRuleCommand(prompt);
   if (ruleCommand) {
@@ -82,7 +88,12 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
     const target = (await audits()).find(a => a.pr?.url && a.merge?.status !== 'merged');
     if (!target) return null;
     const merge = await service.verifyMerge(target);
-    if (merge.status === 'merged') return `✅ **Confirmado no GitHub:** o Pull Request #${merge.number} de **${target.label}** foi mesclado${merge.mergedAt ? ` em ${new Date(merge.mergedAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}` : ''}. As correções da auditoria estão no código.`;
+    if (merge.status === 'merged') {
+      const repoName = target.source.type === 'github' ? target.source.repo : target.target?.repo;
+      const project = repoName ? (await new ProjectRegistry(service.deps.db, service.now).list(params.uid).catch(() => [] as ProjectRef[])).find(p => p.repo?.toLowerCase() === repoName.toLowerCase()) : null;
+      const site = project?.siteUrl ? `\n\n🌐 A Vercel publica sozinha em 1 a 3 minutos. Depois diga **"confira o site do ${project.name}"** que eu abro ${project.siteUrl} e confiro se entrou no ar.` : '';
+      return `✅ **Confirmado no GitHub:** o Pull Request #${merge.number} de **${target.label}** foi mesclado${merge.mergedAt ? ` em ${new Date(merge.mergedAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}` : ''}. ${target.change ? 'O pedido está no código.' : 'As correções da auditoria estão no código.'}${site}`;
+    }
     if (merge.status === 'open') return `Ainda não: o Pull Request #${merge.number} continua **aberto** (${merge.url}). Falta clicar em **Merge pull request**. Depois me diga "merge ok" de novo.`;
     if (merge.status === 'closed') return `O Pull Request #${merge.number} foi **fechado sem merge** (${merge.url}). As correções não entraram no código.`;
     return `Não encontrei no GitHub o Pull Request da branch \`${target.result?.branch}\`. Ele pode ter sido apagado.`;
@@ -145,6 +156,82 @@ export async function externalAuditReply(service: ExternalAuditService, params: 
   return created.source.type === 'zip' && !created.target
     ? `${started}\n\nComo veio em ZIP, no fim vou precisar do link do repositório no GitHub para abrir o PR (pode mandar já ou quando eu terminar).`
     : started;
+}
+
+/** Busca usada na conferência do site (trocada nos testes). */
+export let fetchForLiveCheck: typeof fetch = (input, init) => fetch(input, init);
+export function setLiveCheckFetch(fetcher: typeof fetch) { fetchForLiveCheck = fetcher; }
+
+/**
+ * "meus projetos", "projeto X: repo … site …", pedido específico ("no Froc Rota, adicione…" → confirma com
+ * "pode começar") e "confira o site do X". Devolve null quando a mensagem não é sobre isso.
+ */
+export async function projectConversationReply(service: ExternalAuditService, params: { uid: string; tenantId: string; conversationId: string; prompt: string },
+  fetcher: typeof fetch = fetchForLiveCheck): Promise<string | null> {
+  const prompt = params.prompt.trim();
+  const command = parseProjectCommand(prompt);
+  const confirm = isChangeConfirm(prompt);
+  const cancel = isChangeCancel(prompt);
+  const live = isLiveCheckRequest(prompt);
+  const change = isChangeRequest(prompt);
+  if (!command && !confirm && !cancel && !live && !change) return null;
+  const registry = new ProjectRegistry(service.deps.db, service.now);
+
+  if (command?.action === 'list') {
+    const projects = await registry.list(params.uid);
+    return `📁 **Seus projetos (${projects.length}):**\n${projects.map(p => `- **${p.name}** — ${p.repo ? `\`${p.owner}/${p.repo}\`` : 'sem repositório cadastrado'}${p.siteUrl ? ` · ${p.siteUrl}` : ''}${p.androidPackage ? ` · app ${p.androidPackage}` : ''}`).join('\n')}\n\n` +
+      'Para cadastrar ou completar: **"projeto Froc X: repo https://github.com/dono/repo site https://... app com.exemplo.app"**. Para tirar: **"remova o projeto Froc X"**.\n' +
+      'Depois é só pedir pelo nome: **"no Froc Rota, adicione …"** ou **"confira o site do Froc Sobrenatural"**.';
+  }
+  if (command?.action === 'upsert') {
+    const saved = await registry.upsert(params.uid, command);
+    return `📌 **Projeto ${saved.name} salvo:** ${saved.repo ? `repositório \`${saved.owner}/${saved.repo}\`` : 'sem repositório'}${saved.siteUrl ? `, site ${saved.siteUrl}` : ''}${saved.androidPackage ? `, app ${saved.androidPackage}` : ''}.`;
+  }
+  if (command?.action === 'remove') {
+    const removed = await registry.remove(params.uid, command.name);
+    return removed ? `🗑️ Tirei o projeto **${removed.name}** da sua lista.` : `Não achei o projeto "${command.name}" na sua lista. Diga "meus projetos" para ver os nomes.`;
+  }
+
+  if (cancel) {
+    return (await registry.dropPending(params.uid, params.conversationId)) ? '👍 Cancelei o pedido. Não mexi em nada.' : null;
+  }
+  if (confirm) {
+    const pending = await registry.takePending(params.uid, params.conversationId);
+    if (!pending) return null;
+    const running = (await service.forConversation(params.uid, params.conversationId))
+      .find(a => (a.status === 'queued' || a.status === 'running') && a.source.type === 'github' && a.source.owner === pending.owner && a.source.repo === pending.repo);
+    if (running) return `Já tem um trabalho ${running.status === 'running' ? 'rodando' : 'na fila'} em **${running.label}** nesta conversa. Espere ele terminar e peça de novo, para os dois não mexerem nos mesmos arquivos.`;
+    const created = await service.create({ uid: params.uid, tenantId: params.tenantId, conversationId: params.conversationId,
+      source: { type: 'github', owner: pending.owner, repo: pending.repo, ref: null, url: `https://github.com/${pending.owner}/${pending.repo}` }, target: null,
+      change: { instruction: pending.instruction, projectName: pending.projectName } });
+    return formatChangeStarted(pending.projectName, created.label, pending.instruction, Boolean(created.dispatch?.success), created.dispatch?.message || '');
+  }
+
+  const projects = await registry.list(params.uid);
+  let project = findProjectMention(prompt, projects);
+  // Pedido com o link de um repositório que ainda não está na lista: vale só para este pedido.
+  if (!project && change) {
+    const repo = parseGithubRepoUrl(githubUrlsIn(prompt)[0]);
+    if (repo) project = { id: `${repo.owner}-${repo.repo}`.toLowerCase(), name: repo.repo, aliases: [], owner: repo.owner, repo: repo.repo, siteUrl: null, androidPackage: null };
+  }
+  if (live && project && !change) {
+    if (!project.siteUrl) return `O projeto **${project.name}** não tem site cadastrado. Me mande: "projeto ${project.name}: site https://..."`;
+    return formatLiveCheck(project.name, await liveSiteCheck(project, fetcher));
+  }
+  if (change && project) {
+    if (!project.repo || !project.owner) return `Para mexer no **${project.name}** preciso do repositório no GitHub. Me mande: **"projeto ${project.name}: repo https://github.com/dono/repo"** e depois repita o pedido.`;
+    const instruction = changeInstruction(prompt);
+    await registry.savePending(params.uid, params.conversationId, project, instruction);
+    return [
+      `Entendi o pedido para **${project.name}** (\`${project.owner}/${project.repo}\`):`,
+      `> ${instruction}`,
+      '',
+      'Vou baixar o projeto no executor isolado, planejar, escrever um teste do pedido quando der, fazer a mudança, rodar instalação, tipos, testes e build, passar no revisor e abrir o Pull Request. Leva de 20 a 90 minutos e você só clica em Merge no fim.',
+      '',
+      'Se estiver certo, responda **"pode começar"**. Para desistir: **"cancela o pedido"**. (O pedido fica guardado por 30 minutos.)',
+    ].join('\n');
+  }
+  return null;
 }
 
 /** Andamento real de uma auditoria que ainda não terminou. */
@@ -240,7 +327,8 @@ export class ExternalAuditChatService {
       text = await externalAuditReply(service, { role: params.trustedUserRole, uid: params.userId, tenantId,
         conversationId: params.conversationId, prompt: params.prompt, hasAttachments: Boolean(params.attachments?.length) }, githubActionsRuns);
     } catch (error) {
-      const asked = Boolean(auditRequestUrls(params.prompt)) || isMergeOkCommand(params.prompt) || isOpenPullRequestCommand(params.prompt) || isAuditStatusQuestion(params.prompt);
+      const asked = Boolean(auditRequestUrls(params.prompt)) || isMergeOkCommand(params.prompt) || isOpenPullRequestCommand(params.prompt) || isAuditStatusQuestion(params.prompt) ||
+        Boolean(parseProjectCommand(params.prompt)) || isChangeConfirm(params.prompt);
       // Um link do GitHub sem pedido de auditoria segue para o chat normal mesmo se a consulta falhar.
       if (!asked) return null;
       text = `⚠️ ${error instanceof Error ? error.message : 'Não consegui registrar a auditoria agora.'}`;

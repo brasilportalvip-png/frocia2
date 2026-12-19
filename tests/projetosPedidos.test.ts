@@ -1,0 +1,424 @@
+/**
+ * 19/12/2026 — O Froc IA trabalha como o Claude trabalhou nos sites do dono:
+ * conhece os projetos pelo nome, faz um PEDIDO específico com teste e PR, e confere o site no ar.
+ */
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { createZip, runExternalAudit, validateAuditRequest } from '../worker/external-audit.mjs';
+import { run } from '../worker/sandbox-process.mjs';
+import { ExternalAuditService, type DbLike } from '../server/externalAudit/externalAuditService.js';
+import { externalAuditReply, projectConversationReply } from '../server/externalAudit/externalAuditChatService.js';
+import { DEFAULT_PROJECTS, formatLiveCheck, liveSiteCheck, safeSiteUrl } from '../server/externalAudit/projectRegistry.js';
+import { formatAuditEvent, formatAuditFinished } from '../server/externalAudit/externalAuditMessages.js';
+import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, parseProjectCommand, type ProjectRef } from '../shared/projectIntent.js';
+import { isAuditConversationMessage } from '../shared/externalAuditIntent.js';
+import type { GithubApi } from '../server/externalAudit/githubPullRequest.js';
+
+// ---------------------------------------------------------------- banco em memória (mesma forma do Firestore Admin)
+function memoryDb() {
+  const rows = new Map<string, Map<string, any>>();
+  const table = (name: string) => { if (!rows.has(name)) rows.set(name, new Map()); return rows.get(name)!; };
+  const clone = (v: any) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  const ref = (name: string, id: string) => ({
+    async get() { const d = table(name).get(id); return { exists: d !== undefined, id, data: () => clone(d) }; },
+    async set(data: any, options?: any) { table(name).set(id, options?.merge ? { ...(table(name).get(id) || {}), ...clone(data) } : clone(data)); },
+    async update(data: any) { if (!table(name).has(id)) throw new Error('not_found'); table(name).set(id, { ...table(name).get(id), ...clone(data) }); },
+    async delete() { table(name).delete(id); },
+  });
+  const query = (name: string, filters: Array<[string, string, any]>, max = Infinity): any => ({
+    where: (f: string, op: string, v: any) => query(name, [...filters, [f, op, v]], max),
+    limit: (n: number) => query(name, filters, n),
+    async get() {
+      const docs = [...table(name).entries()].filter(([, d]) => filters.every(([f, op, v]) => (op === 'in' ? v.includes(d[f]) : d[f] === v)))
+        .slice(0, max).map(([id, d]) => ({ exists: true, id, data: () => clone(d) }));
+      return { docs };
+    },
+  });
+  const db: DbLike = {
+    collection: (name: string) => ({ ...query(name, []), doc: (id: string) => ref(name, id) }),
+    async runTransaction(fn) { const w: Array<() => Promise<unknown>> = []; const r = await fn({ get: x => x.get(), update: (x, d) => { w.push(() => x.update(d)); } }); for (const f of w) await f(); return r; },
+  };
+  return { db, rows };
+}
+
+function fakeGithub() {
+  const calls: Array<{ method: string; path: string; body: any }> = [];
+  let blob = 0;
+  const api: GithubApi = async (method, p, body) => {
+    calls.push({ method, path: p, body });
+    if (method === 'GET' && /^\/repos\/[^/]+\/[^/]+$/.test(p)) return { status: 200, json: { default_branch: 'main', permissions: { push: true } } };
+    if (method === 'GET' && p.includes('/git/commits/')) return { status: 200, json: { tree: { sha: 'tree0' } } };
+    if (method === 'GET' && p.includes('/git/ref/heads/')) return { status: 200, json: { object: { sha: 'c'.repeat(40) } } };
+    if (method === 'GET' && p.includes('/git/trees/')) return { status: 200, json: { tree: [] } };
+    if (method === 'POST' && p.endsWith('/git/blobs')) return { status: 201, json: { sha: `blob${++blob}` } };
+    if (method === 'POST' && p.endsWith('/git/trees')) return { status: 201, json: { sha: 'tree1' } };
+    if (method === 'POST' && p.endsWith('/git/commits')) return { status: 201, json: { sha: 'd'.repeat(40) } };
+    if (method === 'POST' && p.endsWith('/git/refs')) return { status: 201, json: {} };
+    if (method === 'GET' && p.includes('/pulls?state=open')) return { status: 200, json: [] };
+    if (method === 'GET' && p.includes('/pulls?state=all')) return { status: 200, json: [{ number: 7, html_url: 'https://github.com/brasilportalvip-png/Froc-Rota-Turismo/pull/7', state: 'closed', merged_at: '2026-12-19T12:00:00Z', head: { ref: 'froc/auditoria-auditid000' } }] };
+    if (method === 'POST' && p.endsWith('/pulls')) return { status: 201, json: { number: 7, html_url: 'https://github.com/brasilportalvip-png/Froc-Rota-Turismo/pull/7' } };
+    return { status: 404, json: { message: 'Not Found' } };
+  };
+  return { api, calls };
+}
+
+function makeService() {
+  const { db, rows } = memoryDb();
+  const github = fakeGithub();
+  let clock = 1_000_000; let n = 0; let dispatches = 0;
+  const service = new ExternalAuditService({ db, dispatch: async () => { dispatches++; return { success: true, message: 'ok' }; }, now: () => (clock += 1000),
+    writeApi: async () => github.api, newId: () => `auditid${String(++n).padStart(3, '0')}` });
+  return { service, rows, github, dispatches: () => dispatches, advance: (ms: number) => { clock += ms; } };
+}
+const admin = { role: 'admin', uid: 'admin1', tenantId: 't1', conversationId: 'conv1', hasAttachments: false };
+const ask = (service: ExternalAuditService, prompt: string) => externalAuditReply(service, { ...admin, prompt });
+
+// ---------------------------------------------------------------- entender o que o dono escreveu
+describe('Projetos do dono: entender a conversa', () => {
+  const projects: ProjectRef[] = DEFAULT_PROJECTS.map(p => ({ ...p, id: p.name }));
+
+  it('lista, cadastra e remove projeto pela conversa', () => {
+    expect(parseProjectCommand('meus projetos')).toEqual({ action: 'list' });
+    expect(parseProjectCommand('Quais são os meus projetos')).toEqual({ action: 'list' });
+    expect(parseProjectCommand('projeto Froc X: repo https://github.com/brasilportalvip-png/froc-x-uber site https://froc-x-uber.vercel.app app com.frocx.app')).toEqual({
+      action: 'upsert', name: 'Froc X', owner: 'brasilportalvip-png', repo: 'froc-x-uber', siteUrl: 'https://froc-x-uber.vercel.app', androidPackage: 'com.frocx.app' });
+    expect(parseProjectCommand('projeto Manual Católico: site https://manual-cat-lico.vercel.app/')).toMatchObject({ action: 'upsert', siteUrl: 'https://manual-cat-lico.vercel.app', repo: null });
+    expect(parseProjectCommand('remova o projeto Froc X')).toEqual({ action: 'remove', name: 'Froc X' });
+    expect(parseProjectCommand('projeto novo: quero ideias')).toBeNull();
+  });
+
+  it('reconhece o projeto pelo nome, apelido, link do GitHub ou site (o nome mais longo vence)', () => {
+    expect(findProjectMention('no Froc Rota, adicione a wemobi', projects)?.name).toBe('Froc Rota Turismo');
+    expect(findProjectMention('confira o site do caça fantasma', projects)?.name).toBe('Froc Sobrenatural');
+    expect(findProjectMention('mude o título do Froc IA Marketing Engine', projects)?.name).toBe('Froc IA Marketing Engine');
+    expect(findProjectMention('ajuste o https://github.com/brasilportalvip-png/Portal-Vip-Brasil', projects)?.name).toBe('Portal Vip Brasil');
+    expect(findProjectMention('olhe https://froc-x-uber.vercel.app/painel', projects)?.name).toBe('Froc X');
+    expect(findProjectMention('crie um site de pizzaria', projects)).toBeNull();
+  });
+
+  it('pedido específico: verbo de mudança vira pedido; pergunta, auditoria e conversa comum não', () => {
+    expect(isChangeRequest('Adicione a wemobi como parceira de ônibus no Froc Rota Turismo')).toBe(true);
+    expect(isChangeRequest('no Froc Sobrenatural, coloque o botão de excluir conta no painel')).toBe(true);
+    expect(isChangeRequest('troque o preço do pacote de 50 créditos no Froc Sobrenatural para 19,90')).toBe(true);
+    expect(isChangeRequest('faça uma auditoria completa no Froc Rota')).toBe(false);
+    expect(isChangeRequest('como faço para adicionar parceiro no Froc Rota?')).toBe(false);
+    expect(isChangeRequest('adicione isso')).toBe(false);
+    expect(isChangeRequest('crie um post sobre o Froc Rota Turismo para o Instagram')).toBe(false);
+    expect(isChangeRequest('crie uma imagem do Froc Sobrenatural para o Facebook')).toBe(false);
+    expect(isChangeRequest('coloque a foto do fundador na página Sobre do Portal Vip')).toBe(true);
+    expect(changeInstruction('  por favor,   adicione   a wemobi  ')).toBe('adicione a wemobi');
+  });
+
+  it('confirmação e cancelamento não se confundem com o "sim"/"confirmar" dos comandos do site', () => {
+    for (const t of ['pode começar', 'Pode começar!', 'sim, pode começar', 'confirmo o pedido', 'manda bala']) expect(isChangeConfirm(t)).toBe(true);
+    for (const t of ['sim', 'confirmar', 'pode excluir', 'pode']) expect(isChangeConfirm(t)).toBe(false);
+    expect(isChangeCancel('cancela o pedido')).toBe(true);
+    expect(isChangeCancel('cancelar')).toBe(false);
+  });
+
+  it('conferir o site no ar', () => {
+    expect(isLiveCheckRequest('confira o site do Froc Sobrenatural')).toBe(true);
+    expect(isLiveCheckRequest('veja se o Froc Rota está no ar')).toBe(true);
+    expect(isLiveCheckRequest('verifique as páginas do Portal Vip')).toBe(true);
+    expect(isLiveCheckRequest('escreva um texto sobre turismo')).toBe(false);
+  });
+
+  it('o chat do administrador manda direto ao servidor (sem cair no "confirmar" dos comandos do site)', () => {
+    expect(isAuditConversationMessage('meus projetos')).toBe(true);
+    expect(isAuditConversationMessage('pode começar')).toBe(true);
+    expect(isAuditConversationMessage('cancela o pedido')).toBe(true);
+    expect(isAuditConversationMessage('projeto Froc X: site https://froc-x-uber.vercel.app')).toBe(true);
+    expect(isAuditConversationMessage('olá, tudo bem?')).toBe(false);
+  });
+
+  it('endereço do site: só https público (nada de IP, localhost ou rede interna)', () => {
+    expect(safeSiteUrl('https://froc-rota-turismo.vercel.app/')).toBe('https://froc-rota-turismo.vercel.app');
+    for (const bad of ['http://site.com', 'https://127.0.0.1', 'https://localhost', 'https://user:pw@site.com', 'https://intranet', 'https://x.internal']) expect(safeSiteUrl(bad)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------- conversa completa
+describe('Projetos do dono: pela conversa', () => {
+  it('"meus projetos" mostra os projetos conhecidos; dá para completar o repositório', async () => {
+    const { service, rows } = makeService();
+    const list = await ask(service, 'meus projetos');
+    expect(list).toMatch(/Seus projetos \(10\)/);
+    expect(list).toMatch(/Froc Rota Turismo\*\* — `brasilportalvip-png\/Froc-Rota-Turismo`/);
+    expect(list).toMatch(/Froc X\*\* — sem repositório cadastrado/);
+    expect(await ask(service, 'projeto Froc X: repo https://github.com/brasilportalvip-png/froc-x-uber')).toMatch(/Projeto Froc X salvo:\*\* repositório `brasilportalvip-png\/froc-x-uber`, site https:\/\/froc-x-uber\.vercel\.app/);
+    expect([...rows.get('owner_projects')!.values()].filter(p => p.uid === 'admin1')).toHaveLength(10);
+    expect(await ask(service, 'remova o projeto Froc X')).toMatch(/Tirei o projeto \*\*Froc X\*\*/);
+    expect(await ask(service, 'meus projetos')).toMatch(/Seus projetos \(9\)/);
+  });
+
+  it('pedido específico: pergunta antes, só começa com "pode começar" e vai para a fila com o pedido', async () => {
+    const { service, rows, dispatches } = makeService();
+    const reply = await ask(service, 'No Froc Rota, adicione a wemobi (Awin 41828) como parceira de ônibus');
+    expect(reply).toMatch(/Entendi o pedido para \*\*Froc Rota Turismo\*\* \(`brasilportalvip-png\/Froc-Rota-Turismo`\)/);
+    expect(reply).toMatch(/responda \*\*"pode começar"\*\*/);
+    expect(rows.get('external_audits')?.size || 0).toBe(0);
+    expect(dispatches()).toBe(0);
+    const started = await ask(service, 'pode começar');
+    expect(started).toMatch(/Vou fazer o pedido em \*\*Froc Rota Turismo\*\*/);
+    expect(started).toMatch(/> No Froc Rota, adicione a wemobi \(Awin 41828\) como parceira de ônibus/);
+    const [doc] = [...rows.get('external_audits')!.values()];
+    expect(doc.change).toEqual({ instruction: 'No Froc Rota, adicione a wemobi (Awin 41828) como parceira de ônibus', projectName: 'Froc Rota Turismo' });
+    expect(doc.source).toMatchObject({ type: 'github', owner: 'brasilportalvip-png', repo: 'Froc-Rota-Turismo' });
+    expect(dispatches()).toBe(1);
+    // O pedido foi usado: "pode começar" de novo só conta o andamento, não cria outro.
+    expect(await ask(service, 'pode começar')).not.toMatch(/Vou fazer o pedido/);
+    expect(rows.get('external_audits')!.size).toBe(1);
+  });
+
+  it('cancelar, pedido vencido e projeto sem repositório', async () => {
+    const { service, rows, advance } = makeService();
+    await ask(service, 'no Froc Sobrenatural, troque o texto do botão Sair para Sair da conta');
+    expect(await ask(service, 'cancela o pedido')).toMatch(/Cancelei o pedido/);
+    expect(await ask(service, 'pode começar')).toBeNull();
+    await ask(service, 'no Froc Sobrenatural, troque o texto do botão Sair para Sair da conta');
+    advance(31 * 60_000);
+    expect(await ask(service, 'pode começar')).toBeNull();
+    expect(rows.get('external_audits')?.size || 0).toBe(0);
+    expect(await ask(service, 'no Froc X, mude a cor do botão de chamar corrida para verde')).toMatch(/preciso do repositório no GitHub/);
+  });
+
+  it('pedido com link de um repositório fora da lista também vale', async () => {
+    const { service } = makeService();
+    expect(await ask(service, 'adicione um rodapé com o CNPJ em https://github.com/dono/loja-nova')).toMatch(/Entendi o pedido para \*\*loja-nova\*\* \(`dono\/loja-nova`\)/);
+  });
+
+  it('não atrapalha a auditoria completa nem a conversa comum', async () => {
+    const { service, rows } = makeService();
+    expect(await ask(service, 'faça uma auditoria completa em https://github.com/dono/app')).toMatch(/auditoria completa de \*\*dono\/app\*\*/);
+    expect([...rows.get('external_audits')!.values()][0].change).toBeNull();
+    expect(await ask(service, 'escreva um poema sobre o mar')).toBeNull();
+    expect(await projectConversationReply(service, { uid: 'admin1', tenantId: 't1', conversationId: 'conv1', prompt: 'crie uma imagem de um gato astronauta' })).toBeNull();
+  });
+
+  it('PR do pedido tem título e descrição do pedido; "merge ok" lembra de conferir o site', async () => {
+    const { service, rows, github } = makeService();
+    await ask(service, 'no Froc Rota, adicione a wemobi como parceira de ônibus');
+    await ask(service, 'pode começar');
+    const [doc] = [...rows.get('external_audits')!.values()];
+    const resultPath = await service.saveResult(doc, { files: [{ path: 'src/lib/afiliados.ts', content: 'x' }], report: 'relatório', commitMessage: 'feat: pedido' });
+    await service.ref(doc.id).update({ status: 'completed', result: { summary: '', findingsCount: 0, bySeverity: {}, changedFiles: ['src/lib/afiliados.ts'], verified: true, checksAfter: [], baseSha: 'a'.repeat(40), branch: 'froc/auditoria-auditid000', resultPath } });
+    const fresh = (await service.ref(doc.id).get()).data();
+    const pr = await service.openPullRequest(fresh);
+    expect(pr.url).toMatch(/pull\/7$/);
+    const created = github.calls.find(c => c.method === 'POST' && c.path.endsWith('/pulls'))!;
+    expect(created.body.title).toBe('Pedido Froc IA: no Froc Rota, adicione a wemobi como parceira de ônibus');
+    expect(created.body.body).toMatch(/^\*\*Pedido do dono:\*\* no Froc Rota, adicione a wemobi/);
+    const merged = await ask(service, 'merge ok');
+    expect(merged).toMatch(/foi mesclado/);
+    expect(merged).toMatch(/O pedido está no código/);
+    expect(merged).toMatch(/confira o site do Froc Rota Turismo/);
+  });
+
+  it('mensagens do pedido na conversa', () => {
+    expect(formatAuditEvent({ type: 'change_plan', viable: true, plan: 'Incluir a wemobi na lista de parceiros.', files: ['src/lib/afiliados.ts'], testable: true })).toMatch(/Plano do pedido:.*`src\/lib\/afiliados.ts`.*teste do pedido/s);
+    expect(formatAuditEvent({ type: 'change_plan', viable: false, reason: 'não sei qual tela' })).toMatch(/não vou mexer:\*\* não sei qual tela/);
+    expect(formatAuditEvent({ type: 'checks_before', change: true, checks: [{ id: 'test', command: 'npm test', passed: true, exitCode: 0 }] })).toMatch(/planejar o pedido/);
+    expect(formatAuditFinished({ label: 'dono/app', change: 'adicione X', prUrl: 'https://github.com/dono/app/pull/3', prNumber: 3, changedFiles: ['a.ts'], verified: true, checksAfter: [], findingsCount: 0, proven: [{ id: 'PEDIDO' } as any] }))
+      .toMatch(/Pedido feito em dono\/app\. Abri o Pull Request #3/);
+    expect(formatAuditFinished({ label: 'dono/app', change: 'adicione X', prUrl: null, prNumber: null, changedFiles: [], verified: true, checksAfter: [], findingsCount: 0, undecided: [{ id: 'PEDIDO', reason: 'tentei, mas desfiz: quebrou: build' } as any] }))
+      .toMatch(/Não consegui entregar o pedido.*quebrou: build/s);
+  });
+});
+
+// ---------------------------------------------------------------- executor: o pedido de verdade
+describe('Executor: faz o pedido com teste, roda tudo e passa no revisor', () => {
+  const project = () => createZip([
+    { path: 'loja/package.json', content: JSON.stringify({ name: 'loja', scripts: { test: 'vitest run', build: 'vite build' } }) },
+    { path: 'loja/package-lock.json', content: '{"lockfileVersion":3}' },
+    { path: 'loja/src/parceiros.js', content: "export const PARCEIROS = ['buser', 'deonibus'];\n" },
+    { path: 'loja/src/tela.js', content: "import { PARCEIROS } from './parceiros.js';\nexport const lista = () => PARCEIROS.join(', ');\n" },
+    { path: 'loja/tests/base.test.js', content: 'ok' },
+  ]);
+  type Opts = { plan?: 'ok' | 'inviavel'; change?: 'certo' | 'quebra'; review?: 'aprovar' | 'rejeitar' };
+  function deps(options: Opts = {}) {
+    const events: any[] = []; const prompts: any[] = []; const reviews: any[] = [];
+    const runner = async (command: string, args: string[], cwd: string, timeout: number, extraEnv: Record<string, string>, isolated: boolean) => {
+      if (command === 'git') return run(command, args, cwd, timeout, extraEnv, false);
+      const read = (p: string) => { try { return readFileSync(path.join(cwd, p), 'utf8'); } catch { return ''; } };
+      const result = (ok: boolean, out = '') => ({ exitCode: ok ? 0 : 1, stdout: Buffer.from(out), stderr: Buffer.from(''), startedAt: '', completedAt: '', durationMs: 1 });
+      const temWemobi = read('src/parceiros.js').includes('wemobi');
+      const testeFalha = () => Boolean(read('tests/froc-prova-pedido.test.js')) && !temWemobi;
+      if (command === 'npx' && args[1] === 'vitest') {
+        if (args[3].endsWith('froc-prova-pedido.test.js')) return result(!testeFalha(), testeFalha() ? '× PEDIDO: wemobi entre os parceiros\nexpected [ buser, deonibus ] to include wemobi' : '✓ PEDIDO: wemobi entre os parceiros');
+        return result(true);
+      }
+      if (args[1] === 'test') return result(!testeFalha(), `✓ base${read('tests/froc-prova-pedido.test.js') ? (testeFalha() ? '\nFAIL tests/froc-prova-pedido.test.js > PEDIDO' : '\n✓ tests/froc-prova-pedido.test.js > PEDIDO') : ''}`);
+      if (args[1] === 'build') return result(!read('src/parceiros.js').includes('ERRO'));
+      return result(true);
+    };
+    const call = (name: string, args: any) => ({ candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ functionCall: { name, args } }] } }] });
+    const answer = (obj: any) => ({ candidates: [{ finishReason: 'STOP' }], text: JSON.stringify(obj) });
+    const generateContent = async (request: any) => {
+      prompts.push(request);
+      const sys = String(request.config.systemInstruction);
+      if (sys.includes('revisor independente')) {
+        const input = JSON.parse(request.contents[0].text);
+        reviews.push(input);
+        return answer({ files: input.changes.map((c: any) => ({ path: c.path, verdict: options.review ?? 'aprovar', reason: options.review === 'rejeitar' ? 'vai além do pedido' : 'faz exatamente o pedido' })) });
+      }
+      const step = request.contents.filter((c: any) => c.role === 'model').length;
+      const task = JSON.parse(request.contents[0].parts[0].text);
+      if (sys.includes('recebe um PEDIDO do dono')) {
+        if (step === 0) return call('search', { pattern: 'buser' });
+        if (options.plan === 'inviavel') return call('concluir_plano', { viavel: false, motivo: 'não sei qual número da Awin usar', plano: '', arquivos: [], testavel: false });
+        return call('concluir_plano', { viavel: true, plano: 'Incluir "wemobi" na lista PARCEIROS.', arquivos: ['src/parceiros.js', 'package.json', '../fora.js'], testavel: true });
+      }
+      if (sys.includes('verifica o PEDIDO do dono')) {
+        if (step === 0) return call('write_test', { path: task.caminhoDoTeste, content: "test('PEDIDO: wemobi entre os parceiros', () => expect(PARCEIROS).toContain('wemobi'));" });
+        if (step === 1) return call('run_test', { path: task.caminhoDoTeste });
+        return call('concluir_prova', { reproduzido: true, motivo: 'falha: wemobi ainda não está na lista' });
+      }
+      if (sys.includes('fazendo o PEDIDO do dono')) {
+        if (step === 0) return call('read_file', { path: 'src/parceiros.js' });
+        if (step === 1) return call('write_file', { path: 'src/parceiros.js', content: options.change === 'quebra' ? "export const PARCEIROS = ['buser', 'deonibus', 'wemobi']; // ERRO\n" : "export const PARCEIROS = ['buser', 'deonibus', 'wemobi'];\n" });
+        if (step === 2) return call('write_file', { path: 'package.json', content: '{}' });
+        return call('concluir_correcao', { corrigido: true, resumo: 'wemobi incluída na lista de parceiros' });
+      }
+      throw new Error(`pedido inesperado ao Gemini: ${sys.slice(0, 80)}`);
+    };
+    const browserCheck = async () => ({ applicable: true, pages: [{ path: '/', errors: [] }] });
+    return { events, prompts, reviews, deps: { runner, generateContent, browserCheck, emit: (e: any) => events.push(e), ownership: async () => undefined,
+      fileOwnership: async () => undefined, cleanup: async () => 0, wait: async () => undefined, model: 'gemini-test' } };
+  }
+  const request = () => ({ auditId: 'pedido1234', nonce: 'n'.repeat(24), change: { instruction: 'adicione a wemobi como parceira de ônibus' },
+    source: { type: 'zip', zipBase64: project().toString('base64'), fileName: 'loja.zip' } });
+
+  it('valida o pedido: texto curto demais ou gigante é recusado', () => {
+    expect(validateAuditRequest(request()).change).toEqual({ instruction: 'adicione a wemobi como parceira de ônibus' });
+    expect(() => validateAuditRequest({ ...request(), change: { instruction: 'oi' } })).toThrow('invalid_change');
+    expect(() => validateAuditRequest({ ...request(), change: { instruction: 'x'.repeat(2001) } })).toThrow('invalid_change');
+    expect(validateAuditRequest({ ...request(), change: undefined }).change).toBeNull();
+  });
+
+  it('planeja, escreve o teste do pedido (falha antes), faz a mudança, roda tudo, revisor aprova e entrega para o PR', async () => {
+    const { events, reviews, deps: d } = deps();
+    const result = await runExternalAudit(request(), d);
+    expect(events.map(e => e.type)).toEqual(['source', 'checks_before', 'browser_before', 'change_plan', 'change_test', 'round', 'review']);
+    expect(events.find(e => e.type === 'change_plan').files).toEqual(['src/parceiros.js']); // package.json e caminho de fora ficam de fora
+    expect(events.find(e => e.type === 'change_test')).toMatchObject({ ok: true, path: 'tests/froc-prova-pedido.test.js' });
+    expect(result.proven.map((f: any) => f.id)).toEqual(['PEDIDO']);
+    expect(result.files.map((f: any) => f.path).sort()).toEqual(['src/parceiros.js', 'tests/froc-prova-pedido.test.js']);
+    expect(result.files.find((f: any) => f.path === 'src/parceiros.js')?.content).toContain("'wemobi'");
+    expect(result.verified).toBe(true);
+    expect(result.commitMessage).toBe('feat: pedido do dono pelo Froc IA - adicione a wemobi como parceira de ônibus');
+    expect(result.report).toMatch(/^## Pedido do dono\nadicione a wemobi/);
+    // O revisor sabe que foi pedido do dono (senão rejeitaria "funcionalidade nova").
+    expect(reviews[0].pedidoDoDono).toBe('adicione a wemobi como parceira de ônibus');
+  });
+
+  it('regras do pedido: fazer exatamente o pedido (e não as regras de "não crie funcionalidade" da auditoria)', async () => {
+    const { prompts, deps: d } = deps();
+    await runExternalAudit(request(), d);
+    const planTask = JSON.parse(prompts.find(p => String(p.config.systemInstruction).includes('recebe um PEDIDO')).contents[0].parts[0].text);
+    expect(planTask.regras.dono.join(' ')).toMatch(/faca exatamente o que ele pediu/);
+    expect(planTask.regras.dono.join(' ')).not.toMatch(/Nao crie funcionalidades novas/);
+  });
+
+  it('mudança que quebra o build é tentada de novo com o erro e, se continuar quebrando, é desfeita', async () => {
+    const { events, deps: d } = deps({ change: 'quebra' });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
+    expect(result.proven).toEqual([]);
+    expect(result.undecided[0]).toMatchObject({ id: 'PEDIDO' });
+    expect(result.undecided[0].reason).toMatch(/tentei, mas desfiz: quebrou: build/);
+    expect(events.filter(e => e.type === 'round').length).toBe(2);
+  });
+
+  it('revisor rejeita: o pedido inteiro é desfeito (nada pela metade)', async () => {
+    const { deps: d } = deps({ review: 'rejeitar' });
+    const result = await runExternalAudit(request(), d);
+    expect(result.files).toEqual([]);
+    expect(result.undecided[0].reason).toMatch(/revisor/);
+  });
+
+  it('pedido que não dá para fazer com segurança: explica e não mexe', async () => {
+    const { events, deps: d } = deps({ plan: 'inviavel' });
+    const result = await runExternalAudit(request(), d);
+    expect(events.find(e => e.type === 'change_plan')).toMatchObject({ viable: false, reason: 'não sei qual número da Awin usar' });
+    expect(result.files).toEqual([]);
+    expect(result.undecided[0].reason).toMatch(/não fiz o pedido: não sei qual número da Awin usar/);
+  });
+});
+
+// ---------------------------------------------------------------- conferir o site no ar
+describe('Conferir o site no ar', () => {
+  const site = 'https://froc-sobrenatural-ca-a-fantasma.vercel.app';
+  const page = (body: string, extra = '') => `<html><head><title>Caça Fantasma App: Detector Paranormal</title><meta name="description" content="${'Estação de investigação paranormal no celular com psicofonia, medidor EMF e câmera.'}">` +
+    `<link rel="canonical" href="${site}/"><meta name="google-site-verification" content="abc"><meta property="og:image" content="${site}/og.png">${extra}</head><body>${body}</body></html>`;
+  const texto = Array.from({ length: 80 }, (_, i) => `palavra${i}`).join(' ');
+  function fetcher(overrides: Record<string, { status: number; body: string }> = {}) {
+    const routes: Record<string, { status: number; body: string }> = {
+      [`${site}/`]: { status: 200, body: page(texto) },
+      [`${site}/robots.txt`]: { status: 200, body: `User-agent: *\nAllow: /\nSitemap: ${site}/sitemap.xml\n` },
+      [`${site}/sitemap.xml`]: { status: 200, body: `<sitemapindex><sitemap><loc>${site}/s1.xml</loc></sitemap></sitemapindex>` },
+      [`${site}/s1.xml`]: { status: 200, body: `<urlset><url><loc>${site}/sobre</loc><lastmod>2026-12-19</lastmod></url><url><loc>${site}/excluir-conta</loc></url></urlset>` },
+      [`${site}/sobre`]: { status: 200, body: 'ok' },
+      [`${site}/excluir-conta`]: { status: 404, body: 'não encontrado' },
+      [`${site}/.well-known/assetlinks.json`]: { status: 200, body: JSON.stringify([{ target: { package_name: 'com.froc.sobrenatural', sha256_cert_fingerprints: ['AA', 'BB'] } }]) },
+      ...overrides,
+    };
+    const seen: string[] = [];
+    const f = (async (url: string) => {
+      seen.push(String(url));
+      const r = routes[String(url)];
+      if (!r) return new Response('não', { status: 404 });
+      return new Response(r.body, { status: r.status });
+    }) as unknown as typeof fetch;
+    return { f, seen };
+  }
+
+  it('confere página, Google, robots, sitemap (e páginas dele) e o assetlinks do app', async () => {
+    const { f } = fetcher();
+    const result = await liveSiteCheck({ name: 'Froc Sobrenatural', siteUrl: site, androidPackage: 'com.froc.sobrenatural' }, f);
+    const by = (label: string) => result.items.find(i => i.label === label)!;
+    expect(by('Página inicial').ok).toBe(true);
+    expect(by('Título (Google)').detail).toMatch(/Caça Fantasma App/);
+    expect(by('Liberado para o Google').ok).toBe(true);
+    expect(by('Sitemap')).toMatchObject({ ok: true, detail: '2 página(s), atualizado por último em 19/12/2026' });
+    expect(by('Páginas do sitemap')).toMatchObject({ ok: false });
+    expect(by('Páginas do sitemap').detail).toMatch(/\/excluir-conta \(HTTP 404\)/);
+    expect(by('App Android (assetlinks)')).toMatchObject({ ok: true, detail: 'com.froc.sobrenatural com 2 chave(s)' });
+    expect(result.problems).toBe(1);
+    const text = formatLiveCheck('Froc Sobrenatural', result);
+    expect(text).toMatch(/^❌ \*\*Froc Sobrenatural no ar \(https:\/\/froc-sobrenatural-ca-a-fantasma\.vercel\.app\): 1 problema/);
+    expect(text).toMatch(/✅ \*\*App Android \(assetlinks\):\*\*/);
+  });
+
+  it('pega noindex, robots que bloqueia tudo e assetlinks sem o pacote', async () => {
+    const { f } = fetcher({
+      [`${site}/`]: { status: 200, body: page(texto, '<meta name="robots" content="noindex">') },
+      [`${site}/robots.txt`]: { status: 200, body: 'User-agent: *\nDisallow: /\n' },
+      [`${site}/.well-known/assetlinks.json`]: { status: 200, body: JSON.stringify([{ target: { package_name: 'com.outro', sha256_cert_fingerprints: ['AA'] } }]) },
+    });
+    const result = await liveSiteCheck({ name: 'X', siteUrl: site, androidPackage: 'com.froc.sobrenatural' }, f);
+    const by = (label: string) => result.items.find(i => i.label === label)!;
+    expect(by('Liberado para o Google').ok).toBe(false);
+    expect(by('robots.txt')).toMatchObject({ ok: false, detail: 'bloqueia o site inteiro para os buscadores' });
+    expect(by('App Android (assetlinks)').detail).toMatch(/não cita o pacote com\.froc\.sobrenatural/);
+  });
+
+  it('pela conversa: "confira o site do Froc Sobrenatural" usa o site cadastrado', async () => {
+    const { service } = makeService();
+    const { f, seen } = fetcher();
+    const reply = await projectConversationReply(service, { uid: 'admin1', tenantId: 't1', conversationId: 'conv1', prompt: 'confira o site do Froc Sobrenatural' }, f);
+    expect(reply).toMatch(/Froc Sobrenatural no ar/);
+    expect(seen[0]).toBe(`${site}/`);
+    expect(seen).toContain(`${site}/.well-known/assetlinks.json`);
+    const semSite = await projectConversationReply(service, { uid: 'admin1', tenantId: 't1', conversationId: 'conv1', prompt: 'projeto Loja Nova: repo https://github.com/dono/loja-nova' }, f);
+    expect(semSite).toMatch(/Loja Nova salvo/);
+    expect(await projectConversationReply(service, { uid: 'admin1', tenantId: 't1', conversationId: 'conv1', prompt: 'confira o site da Loja Nova' }, f)).toMatch(/não tem site cadastrado/);
+  });
+
+  it('endereço inválido nem é buscado', async () => {
+    const { f, seen } = fetcher();
+    const result = await liveSiteCheck({ name: 'X', siteUrl: 'http://127.0.0.1', androidPackage: null }, f);
+    expect(result.problems).toBe(1);
+    expect(seen).toEqual([]);
+  });
+});

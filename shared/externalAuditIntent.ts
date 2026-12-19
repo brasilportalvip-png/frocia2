@@ -2,6 +2,8 @@
  * Comandos de conversa da Auditoria completa de projetos externos (somente administrador).
  * Tudo acontece na conversa: o Froc IA responde e relata o andamento como mensagens.
  */
+import { isProjectConversationMessage } from './projectIntent.js';
+
 const normalize = (value: string) =>
   value.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 
@@ -57,7 +59,7 @@ export function isAuditStatusQuestion(text: string): boolean {
  */
 export function isAuditConversationMessage(text: string): boolean {
   return Boolean(auditRequestUrls(text)?.sourceUrl) || isMergeOkCommand(text) || isOpenPullRequestCommand(text) || isAuditStatusQuestion(text) ||
-    Boolean(parseRuleCommand(text)) || Boolean(parseScheduleCommand(text));
+    Boolean(parseRuleCommand(text)) || Boolean(parseScheduleCommand(text)) || isProjectConversationMessage(text);
 }
 
 const FOLLOW_UP = /^(?:ok+|okay|blz|beleza|certo|ta bom|ta|tudo bem|show|perfeito|valeu|obrigad[oa]|aguardando|esperando|to esperando|estou esperando|e ai|e agora|e entao|cade|cade o resultado|e o resultado|ja foi|terminou|acabou|\?+|\.+)[\s!?.]*$/;

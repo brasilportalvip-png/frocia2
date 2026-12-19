@@ -31,7 +31,7 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
       const checks = (event.checks || []) as AuditCheckSummary[];
       if (!checks.length) return null;
       const failing = checks.filter(c => !c.passed && !c.skipped && !c.environment?.length).length;
-      return `🧪 **Antes de mexer em qualquer coisa:**\n${checks.map(checkLine).join('\n')}\n\n${failing ? `${failing} verificação(ões) falhando. Agora a IA está lendo o código e as saídas para achar as causas.` : 'Tudo passou. Agora a IA está lendo o código para achar defeitos que os testes não pegam.'}${excerptBlock(checks)}`;
+      return `🧪 **Antes de mexer em qualquer coisa:**\n${checks.map(checkLine).join('\n')}\n\n${event.change ? `${failing ? `${failing} verificação(ões) já falhavam antes do pedido (não vou mexer nelas). ` : 'Tudo passou. '}Agora vou ler o código e planejar o pedido.` : failing ? `${failing} verificação(ões) falhando. Agora a IA está lendo o código e as saídas para achar as causas.` : 'Tudo passou. Agora a IA está lendo o código para achar defeitos que os testes não pegam.'}${excerptBlock(checks)}`;
     }
     case 'findings': {
       const findings = (event.findings || []) as AuditFindingSummary[];
@@ -91,6 +91,16 @@ export function formatAuditEvent(event: Record<string, any>): string | null {
       if (event.accepted) return `🛠️ **Rodada ${event.round} de correção aceita:** ${event.message}.${files}\nRodei tudo de novo:${checks}`;
       return `↩️ **Rodada ${event.round} descartada:** ${event.message}.${files}${checks ? `\nResultado que me fez desfazer:${checks}` : ''}`;
     }
+    case 'change_plan': {
+      if (!event.viable) return `🧭 **Li o projeto e não vou mexer:** ${event.reason || 'o pedido não ficou claro o bastante para fazer com segurança'}.`;
+      const files = Array.isArray(event.files) ? event.files : [];
+      return `🧭 **Plano do pedido:** ${event.plan || ''}\nArquivos que vou mexer: ${files.map((f: string) => `\`${f}\``).join(', ')}.${event.testable ? ' Vou escrever um teste do pedido antes.' : ' Este pedido não dá para provar com teste automático; vou depender das verificações e do revisor.'}`;
+    }
+    case 'change_test': {
+      return event.ok
+        ? `🧪 **Teste do pedido pronto** (\`${event.path}\`): ele falha agora porque o pedido ainda não existe; vai passar quando eu terminar.`
+        : `🧪 Não consegui um teste confiável para o pedido (${event.reason || 'sem motivo'}). Sigo sem ele, com as verificações e o revisor.`;
+    }
     default:
       return null;
   }
@@ -112,7 +122,7 @@ export function formatAuditStarted(label: string, dispatchOk: boolean, dispatchM
 }
 
 export function formatAuditFinished(input: {
-  label: string; prUrl: string | null; prNumber: number | null; changedFiles: string[]; verified: boolean;
+  label: string; change?: string | null; prUrl: string | null; prNumber: number | null; changedFiles: string[]; verified: boolean;
   checksAfter: AuditCheckSummary[]; findingsCount: number; prError?: string | null;
   proven?: AuditFindingSummary[]; undecided?: Array<AuditFindingSummary & { reason: string }>; notes?: string[];
 }): string {
@@ -125,6 +135,7 @@ export function formatAuditFinished(input: {
   const provenText = (input.proven || []).length
     ? `\n\n**Corrigido e provado:**\n${(input.proven || []).map(f => `- ${f.id} ${f.title}${f.file ? ` — \`${f.file}\`` : ''}`).join('\n')}`
     : '';
+  if (input.change) return formatChangeFinished({ ...input, change: input.change });
   if (!input.changedFiles.length) {
     return `✅ **Auditoria de ${input.label} concluída.** Nenhuma correção passou pela prova, pelos testes e pelo revisor, então não abri Pull Request (não mexi em nada).${decide}${notesText}`;
   }
@@ -146,6 +157,54 @@ export function formatAuditFinished(input: {
     notesText.trim(),
     '',
     'Agora vou esperar o CI e o preview do PR ficarem prontos antes de te dizer para dar Merge.',
+  ].join('\n');
+}
+
+/** Fim de um pedido específico ("adicione…"): o que foi feito, como foi testado e o PR. */
+function formatChangeFinished(input: {
+  label: string; change: string; prUrl: string | null; prNumber: number | null; changedFiles: string[]; verified: boolean;
+  checksAfter: AuditCheckSummary[]; prError?: string | null; proven?: AuditFindingSummary[];
+  undecided?: Array<AuditFindingSummary & { reason: string }>; notes?: string[];
+}): string {
+  const notesText = (input.notes || []).length ? `\n\n**Observações do executor:**\n${(input.notes || []).slice(0, 8).map(n => `- ${n}`).join('\n')}` : '';
+  if (!input.changedFiles.length) {
+    const why = (input.undecided || []).map(u => `- ${u.reason}`).slice(0, 5).join('\n');
+    return `⚠️ **Não consegui entregar o pedido em ${input.label}** com segurança, então não mexi em nada.\n\nPedido: "${input.change}"${why ? `\n\n**Por quê:**\n${why}` : ''}${notesText}\n\nVocê pode explicar com mais detalhes (qual tela, qual texto, qual comportamento) e pedir de novo.`;
+  }
+  const tested = input.verified
+    ? `Rodei tudo de novo no executor isolado depois da mudança:\n${input.checksAfter.map(checkLine).join('\n')}${(input.proven || []).length ? '\nO pedido tem teste próprio (falhava antes, passa depois) e passou pelo revisor independente.' : '\nO revisor independente aprovou a mudança.'}`
+    : 'Este projeto não tem testes automáticos que eu consiga rodar: **confira o PR e o preview com atenção** antes do merge.';
+  if (!input.prUrl) {
+    return `⚠️ **Fiz o pedido em ${input.label}, mas não consegui abrir o Pull Request:** ${input.prError || 'erro desconhecido'}\n\nAs mudanças (${input.changedFiles.length} arquivo(s)) estão guardadas. Quando resolver o acesso, diga **"abra o PR"**.\n\n${tested}`;
+  }
+  return [
+    `✅ **Pedido feito em ${input.label}. Abri o Pull Request #${input.prNumber}:** ${input.prUrl}`,
+    '',
+    `Pedido: "${input.change}"`,
+    `- ${input.changedFiles.length} arquivo(s): ${input.changedFiles.slice(0, 12).map(f => `\`${f}\``).join(', ')}${input.changedFiles.length > 12 ? '…' : ''}`,
+    '',
+    tested,
+    notesText.trim(),
+    '',
+    'Agora vou esperar o CI e o preview do PR antes de te dizer para dar Merge.',
+  ].join('\n');
+}
+
+export function formatChangeStarted(projectName: string, label: string, instruction: string, dispatchOk: boolean, dispatchMessage: string): string {
+  return [
+    `Certo. Vou fazer o pedido em **${projectName}** (\`${label}\`):`,
+    `> ${instruction}`,
+    '',
+    'Do jeito que um engenheiro faria:',
+    '1. baixar o projeto no executor isolado e rodar instalação, tipos, testes e build;',
+    '2. ler o código e planejar quais arquivos mudar;',
+    '3. escrever um teste do pedido (falha antes, passa depois) quando der;',
+    '4. fazer a mudança e rodar tudo de novo — se quebrar algo, desfaço;',
+    '5. passar no revisor independente e abrir o Pull Request para você só clicar em Merge.',
+    '',
+    dispatchOk
+      ? 'Já acionei o executor. Vou escrevendo o andamento aqui.'
+      : `O pedido está na fila, mas não consegui acionar o executor agora (${dispatchMessage}). Ele roda sozinho de hora em hora e eu escrevo aqui quando começar.`,
   ].join('\n');
 }
 

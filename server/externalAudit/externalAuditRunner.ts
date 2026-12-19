@@ -131,10 +131,12 @@ export class ExternalAuditRunner {
     // Regras que o dono salvou pela conversa para este projeto.
     const repoName = doc.source.type === 'github' ? doc.source.repo : doc.target?.repo;
     const ownerRules = repoName ? (await this.service.rulesFor(doc.uid, repoName)).slice(0, 30) : [];
-    let started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source, ownerRules });
+    const change = doc.change?.instruction ? { instruction: doc.change.instruction } : undefined;
+    const body = { auditId: doc.id, nonce, source, ownerRules, ...(change ? { change } : {}) };
+    let started = await this.call('/audit/jobs', body);
     while (started.status === 429 && this.service.now() < deadline - 60_000) {
       await this.sleep(15_000);
-      started = await this.call('/audit/jobs', { auditId: doc.id, nonce, source, ownerRules });
+      started = await this.call('/audit/jobs', body);
     }
     if (started.status >= 400 || !started.payload.jobId) return fail(started.payload.message || 'o executor recusou o pedido.');
     if (started.payload.nonce !== nonce || started.payload.auditId !== doc.id) return fail('a resposta do executor não corresponde ao pedido.');
@@ -185,7 +187,7 @@ export class ExternalAuditRunner {
   private async finish(doc: ExternalAuditDoc, completed: ExternalAuditDoc, result: NonNullable<ExternalAuditDoc['result']>, payload: any, deadline: number) {
     const pr = result.changedFiles.length ? await this.service.openPullRequest(completed) : null;
     await this.service.postMessage(completed, formatAuditFinished({
-      label: doc.label, prUrl: pr?.url || null, prNumber: pr?.number || null, changedFiles: result.changedFiles,
+      label: doc.label, change: doc.change?.instruction || null, prUrl: pr?.url || null, prNumber: pr?.number || null, changedFiles: result.changedFiles,
       verified: result.verified, checksAfter: result.checksAfter as any, findingsCount: result.findingsCount, prError: pr?.error,
       proven: Array.isArray(payload.proven) ? payload.proven.slice(0, 20) : [], undecided: Array.isArray(payload.undecided) ? payload.undecided.slice(0, 40) : [],
       notes: Array.isArray(payload.notes) ? payload.notes.map(String).slice(0, 8) : [],
