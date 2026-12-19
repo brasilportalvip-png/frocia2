@@ -13,11 +13,11 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { run } from './sandbox-process.mjs';
 import {
-  askJson, FILES_SCHEMA, REVIEW_SCHEMA, FILES_FORMAT_TEXT, REVIEW_FORMAT_TEXT, LOCK_INSTRUCTION, FIX_INSTRUCTION, REVIEW_INSTRUCTION, OWNER_RULES,
+  askJson, FILES_SCHEMA, REVIEW_SCHEMA, FILES_FORMAT_TEXT, REVIEW_FORMAT_TEXT, LOCK_INSTRUCTION, FIX_INSTRUCTION, REVIEW_INSTRUCTION, OWNER_RULES, CHANGE_OWNER_RULES,
   ruleFileCandidates, testConvention, addTestsToScript, failingFindingIds,
 } from './external-audit-quality.mjs';
 import { browserCheck as realBrowserCheck, newBrowserErrors } from './external-audit-browser.mjs';
-import { buildTools, runAgent, singleTestCommand, provesDefect, INVESTIGATE_FINISH, INVESTIGATE_SYSTEM, PROVE_FINISH, PROVE_SYSTEM, FIX_FINISH, FIX_SYSTEM } from './external-audit-agent.mjs';
+import { buildTools, runAgent, singleTestCommand, provesDefect, INVESTIGATE_FINISH, INVESTIGATE_SYSTEM, PROVE_FINISH, PROVE_SYSTEM, FIX_FINISH, FIX_SYSTEM, CHANGE_PLAN_FINISH, CHANGE_PLAN_SYSTEM, CHANGE_TEST_SYSTEM, CHANGE_SYSTEM } from './external-audit-agent.mjs';
 import { patchThinkingConfig } from './generation-contract.mjs';
 
 export const AUDIT_LIMITS = Object.freeze({
@@ -58,16 +58,19 @@ export function validateAuditRequest(body) {
   const source = body.source;
   if (body.ownerRules !== undefined && (!Array.isArray(body.ownerRules) || body.ownerRules.length > 30 || body.ownerRules.some(r => typeof r !== 'string' || !r.trim() || r.length > 500))) throw new Error('invalid_rules');
   const ownerRules = (body.ownerRules || []).map(r => r.trim());
+  // Pedido especifico do dono ("adicione..."): texto livre, limitado; o executor faz so isso.
+  if (body.change !== undefined && (typeof body.change?.instruction !== 'string' || body.change.instruction.trim().length < 5 || body.change.instruction.length > 2000)) throw new Error('invalid_change');
+  const change = body.change ? { instruction: body.change.instruction.replace(/\s+/g, ' ').trim() } : null;
   if (source?.type === 'github') {
     if (!OWNER.test(source.owner || '') || !REPO.test(source.repo || '') || ['.', '..'].includes(source.repo)) throw new Error('invalid_source');
     if (source.ref !== undefined && source.ref !== null && !REF.test(source.ref)) throw new Error('invalid_source');
-    return { auditId: body.auditId, nonce: body.nonce, ownerRules, source: { type: 'github', owner: source.owner, repo: source.repo, ref: source.ref || null } };
+    return { auditId: body.auditId, nonce: body.nonce, ownerRules, change, source: { type: 'github', owner: source.owner, repo: source.repo, ref: source.ref || null } };
   }
   if (source?.type === 'zip') {
     if (typeof source.zipBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(source.zipBase64)) throw new Error('invalid_source');
     if (Math.floor(source.zipBase64.length * 3 / 4) > AUDIT_LIMITS.zipBytes) throw new Error('zip_too_large');
     const fileName = String(source.fileName || 'projeto.zip').replace(/[^A-Za-z0-9._ -]/g, '_').slice(0, 120);
-    return { auditId: body.auditId, nonce: body.nonce, ownerRules, source: { type: 'zip', zipBase64: source.zipBase64, fileName } };
+    return { auditId: body.auditId, nonce: body.nonce, ownerRules, change, source: { type: 'zip', zipBase64: source.zipBase64, fileName } };
   }
   throw new Error('invalid_source');
 }
@@ -856,7 +859,7 @@ export async function runExternalAudit(request, deps) {
       && (() => { const now = failingTests(r.scan || r.output); return now.length > 0 && now.every(t => t.env && envTests.has(t.name)); })())));
     const failingBefore = before.filter(r => !r.passed && !r.skipped && !(r.id === 'test' && envTests));
     if (envTests) notes.push(`Teste(s) que só falham por falta de um serviço no executor (ex.: banco de dados), não por defeito: ${[...envTests].slice(0, 5).join('; ')}. Não mexi neles; segui com os outros testes e comparei teste a teste. Para rodarem no CI, o projeto precisa do serviço (ou de um banco de teste).`);
-    emit({ type: 'checks_before', checks: before.map(r => checkSummary(r.id === 'test' && envTests ? { ...r, environment: [...envTests].slice(0, 3) } : r)), environmentTests: envTests ? [...envTests] : [] });
+    emit({ type: 'checks_before', change: Boolean(request.change), checks: before.map(r => checkSummary(r.id === 'test' && envTests ? { ...r, environment: [...envTests].slice(0, 3) } : r)), environmentTests: envTests ? [...envTests] : [] });
 
     // Teste no navegador de verdade (antes de mexer): vira a referencia para comparar depois.
     const browse = async () => {
@@ -872,7 +875,7 @@ export async function runExternalAudit(request, deps) {
     };
 
     // 3. Regras do dono e do projeto (lidas antes de qualquer mudanca) e achados com evidencia
-    const rules = { dono: [...OWNER_RULES, ...(request.ownerRules || []).map(r => `Regra do dono para este projeto: ${r}`)], projeto: [] };
+    const rules = { dono: [...(request.change ? CHANGE_OWNER_RULES : OWNER_RULES), ...(request.ownerRules || []).map(r => `Regra do dono para este projeto: ${r}`)], projeto: [] };
     for (const p of ruleFileCandidates(files)) {
       const content = await readProjectText(root, p, 200_000);
       if (content) rules.projeto.push({ path: p, content: content.slice(0, 20_000) });
@@ -880,7 +883,8 @@ export async function runExternalAudit(request, deps) {
     const diagnosticPaths = new Set(failingBefore.flatMap(r => pathsFromDiagnostics(r.output, known)));
     const context = await buildContext(root, files, diagnosticPaths);
     // Especialistas separados: cada um olha o projeto pelo seu foco, com o contexto mais relevante para ele.
-    const analysis = await requestSpecialistFindings({
+    // Pedido especifico: nao procura defeitos; faz exatamente o que o dono pediu (etapa 4d).
+    const analysis = request.change ? { summary: '', findings: [], specialists: [] } : await requestSpecialistFindings({
       deps, model, known, files, root, diagnosticPaths,
       base: {
         task: 'Auditoria completa de ponta a ponta, no seu foco de especialista. Liste os defeitos reais com evidencia. Respeite rules: o que for decisao do dono nao e defeito.',
@@ -895,7 +899,7 @@ export async function runExternalAudit(request, deps) {
       drop: f => (envTests && /(?:^|\/)tests?\//.test(String(f.file || '')) && /postgres|banco|database|ECONNREFUSED|conex/i.test(`${f.title} ${f.evidence || ''}`))
         || (Boolean(plan.checks.find(c => c.inferred)) && f.file === 'package.json' && /script/i.test(f.title) && /\btest/i.test(f.title)),
     });
-    emit({ type: 'findings', summary: analysis.summary, findings: analysis.findings, specialists: analysis.specialists });
+    if (!request.change) emit({ type: 'findings', summary: analysis.summary, findings: analysis.findings, specialists: analysis.specialists });
 
     // 4. Do jeito do Claude: regras do dono, prova antes de corrigir, revisor independente.
     const ask = options => askJson({ generateContent: deps.generateContent, model, nextModel: deps.nextModel, wait: deps.wait, onDiagnostic: deps.onDiagnostic, ...options });
@@ -923,7 +927,7 @@ export async function runExternalAudit(request, deps) {
     const editable = p => p && !LOCKFILE.test(p) && !p.startsWith('.github/') && TEXT_EXT.test(p);
 
     // 4a. Verificacoes que ja falhavam: a propria saida do erro e a prova.
-    if (verified && failingBefore.length) {
+    if (!request.change && verified && failingBefore.length) {
       let feedback = null;
       for (let round = 1; round <= 2; round++) {
         const failing = current.filter(r => !r.passed && !r.skipped && !(r.id === 'test' && testPasses(r)));
@@ -1126,12 +1130,96 @@ export async function runExternalAudit(request, deps) {
       }
     }
 
+    // 4d. Pedido especifico do dono: planejar -> teste do pedido -> fazer -> rodar tudo -> (revisor em 4c).
+    let changePlan = '';
+    if (request.change) {
+      const instruction = request.change.instruction;
+      const pedido = { id: 'PEDIDO', severity: 'alta', title: instruction.slice(0, 140), file: null, line: null };
+      const readText = p => readProjectText(root, p, 1_000_000);
+      const toolsFor = writable => buildTools({ root, files, readText, writeFile: writeTracked, runner, testScript, writable, cleanup });
+      const agent = options => runAgent({ generateContent: deps.generateContent, model, wait: deps.wait, ...options,
+        onStep: step => deps.onDiagnostic?.({ event: 'agent_step', ...step }) });
+      const isTestPath = p => /(?:^|\/)(?:tests?|__tests__|e2e|playwright|cypress)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p);
+      const planOut = await agent({ system: CHANGE_PLAN_SYSTEM, finish: CHANGE_PLAN_FINISH, tools: toolsFor({}).tools, maxSteps: 30,
+        task: JSON.stringify({ pedido: instruction, regras: rules, projeto: { tipo: plan.kind, notas: plan.notes },
+          inventario: files.slice(0, AUDIT_LIMITS.inventoryPaths).map(f => f.path), dica: 'Comece pelo inventario e por search das palavras do pedido; leia os arquivos antes de decidir.' }) });
+      const pr = planOut.result || {};
+      // package.json fica de fora: dependencia nova exige o lockfile, que o executor nao altera.
+      const planned = [...new Set((Array.isArray(pr.arquivos) ? pr.arquivos : []).map(p => safeProjectPath(String(p || ''))).filter(p => p && p !== 'package.json' && editable(p) && !isTestPath(p)))].slice(0, 12);
+      const viable = planOut.finished && pr.viavel !== false && planned.length > 0;
+      changePlan = String(pr.plano || '').slice(0, 1500);
+      const notViable = !planOut.finished ? `o planejamento não terminou (${planOut.error})` : String(pr.motivo || (planned.length ? '' : 'não achei arquivos seguros para mudar')).slice(0, 400);
+      emit({ type: 'change_plan', viable, plan: changePlan, files: planned, testable: pr.testavel !== false && Boolean(verified && testCheck && testsGreen), reason: viable ? null : notViable });
+      if (!viable) {
+        undecided.push({ ...pedido, reason: `não fiz o pedido: ${notViable}` });
+      } else {
+        const main = planned.find(p => known.has(p)) || planned[0];
+        pedido.file = main;
+        // Teste do pedido: falha agora (o pedido ainda nao existe) e passa depois.
+        let testPath = null;
+        if (verified && testCheck && testsGreen && pr.testavel !== false && !outOfTime()) {
+          testPath = convention.pathFor('pedido', main);
+          if (known.has(testPath)) testPath = convention.pathFor(`pedido-${Date.now().toString(36)}`, main);
+          const testTools = toolsFor({ tests: [testPath] });
+          const proof = await agent({ system: CHANGE_TEST_SYSTEM, finish: PROVE_FINISH, tools: testTools.tools, maxSteps: 30,
+            task: JSON.stringify({ pedido: instruction, plano: changePlan, arquivos: planned, caminhoDoTeste: testPath, exemplosDeTeste: convention.examplesFor(main), regras: rules }) });
+          let ok = false; let why = proof.finished ? String(proof.result?.motivo || '') : `não terminou (${proof.error})`;
+          if (testTools.written.has(testPath)) {
+            proofFiles.set('PEDIDO', testPath); await syncScript();
+            const { command, args } = singleTestCommand(testScript, testPath);
+            const alone = await runner(command, args, root, 6 * 60_000, {}, true).finally(() => cleanup());
+            ok = alone.exitCode !== 0 && provesDefect(`${alone.stdout || ''}\n${alone.stderr || ''}`, 'PEDIDO', testPath);
+            if (!ok) why = 'o teste não falhou pelo motivo certo (ou não carregou)';
+          }
+          if (!ok) { proofFiles.delete('PEDIDO'); await restore(testPath); await syncScript(); testPath = null; }
+          emit({ type: 'change_test', ok, path: ok ? testPath : null, reason: ok ? null : why.slice(0, 300) });
+        }
+        // Fazer o pedido (ate 2 rodadas: a segunda recebe o erro da primeira).
+        const snapshot = new Map();
+        for (const p of planned) snapshot.set(p, await readProjectText(root, p, 2_000_000));
+        let feedback = null; let accepted = false; let message = 'o pedido não foi feito';
+        for (let round = 1; round <= 2 && !outOfTime(); round++) {
+          const out = await agent({ system: CHANGE_SYSTEM, finish: FIX_FINISH, tools: toolsFor({ sources: planned }).tools, maxSteps: 40,
+            task: JSON.stringify({ pedido: instruction, plano: changePlan, arquivosPermitidos: planned, testeDoPedido: testPath, regras: rules, falhaDaTentativaAnterior: feedback }) });
+          message = out.finished ? String(out.result?.resumo || 'pedido feito') : `a mudança não terminou (${out.error})`;
+          const touched = [];
+          for (const p of planned) if ((await readProjectText(root, p, 2_000_000)) !== snapshot.get(p)) touched.push(p);
+          if (!touched.length) { message = out.finished ? 'o agente não alterou nenhum arquivo' : message; break; }
+          const merged = await recheck(touched.includes('package.json'));
+          const testRun = merged.find(r => r.id === 'test');
+          const testOk = !testCheck || !testsGreen || testPasses(testRun);
+          const runsTest = !testPath || testRuns(testRun?.scan || testRun?.output || '', [testPath], 'PEDIDO', files.map(x => x.path));
+          const broke = regressed(merged);
+          const browserNew = testOk && !broke.length ? await browserRegression(merged) : [];
+          if (testOk && runsTest && !broke.length && !browserNew.length) { accepted = true; current = merged; break; }
+          message = browserNew.length ? `erro novo no navegador (${browserNew[0].path}: ${browserNew[0].error})` : !testOk ? 'os testes não passaram depois da mudança'
+            : !runsTest ? 'o teste do pedido não roda no "npm test" do projeto' : `quebrou: ${broke.map(r => r.id).join(', ')}`;
+          feedback = { motivo: message, verificacoes: merged.filter(r => !r.passed && !r.skipped).map(r => ({ id: r.id, saida: String(r.output || '').slice(-3000) })),
+            navegador: browserNew.slice(0, 5) };
+          rounds.push({ round: rounds.length + 1, accepted: false, files: touched, message: `PEDIDO (tentativa ${round}): ${message}`, checks: merged.map(r => checkSummary(r, 6)) });
+          emit({ type: 'round', ...rounds.at(-1) });
+        }
+        if (accepted) {
+          proven.push({ ...pedido });
+          rounds.push({ round: rounds.length + 1, accepted: true, files: planned.filter(p => changed.has(p)), message: `PEDIDO: ${message}`, checks: current.map(r => checkSummary(r, 6)) });
+          emit({ type: 'round', ...rounds.at(-1) });
+        } else {
+          for (const p of planned) await restore(p);
+          if (testPath) { proofFiles.delete('PEDIDO'); await restore(testPath); await syncScript(); }
+          current = before;
+          undecided.push({ ...pedido, reason: `tentei, mas desfiz: ${message}`.slice(0, 300) });
+        }
+      }
+      analysis.summary = changePlan || analysis.summary;
+    }
+
     // 4c. Revisor independente: cada arquivo de codigo alterado e julgado por outra IA.
     const reviewable = [...changed.keys()].filter(p => p !== 'package.json' && ![...proofFiles.values(), ...lockFiles.values()].includes(p));
     if (reviewable.length) {
       let review = null; let reviewer = null;
       try {
         const reviewInput = {
+          ...(request.change ? { pedidoDoDono: request.change.instruction, planoDoPedido: changePlan } : {}),
           rules, provenFindings: [...proven, ...rounds.filter(r => r.accepted).map(r => ({ title: r.message }))],
           changes: await Promise.all(reviewable.map(async p => ({ ...reviewChange(p, changed.get(p), await readProjectText(root, p, 1_000_000)),
             ondeEUsado: await callersOf(root, p, files.map(x => x.path), q => readProjectText(root, q, 400_000)) }))),
@@ -1172,6 +1260,13 @@ export async function runExternalAudit(request, deps) {
           } else current = merged;
         } else current = before;
       }
+      // Pedido e uma mudanca so: se o revisor rejeitou qualquer parte, desfaz o pedido inteiro.
+      if (request.change && rejected.length && changed.size) {
+        for (const p of [...changed.keys()]) await restore(p);
+        for (const f of proven.splice(0)) undecided.push({ ...pick(f), reason: `o revisor rejeitou parte do pedido: ${rejected.map(p => `${p} (${verdicts.get(p)?.reason || 'sem aprovação'})`).join('; ')}`.slice(0, 300) });
+        proofFiles.clear(); lockFiles.clear(); current = before;
+        notes.push('O pedido é uma mudança só: como o revisor rejeitou uma parte, desfiz o pedido inteiro em vez de entregar pela metade.');
+      }
     }
     // So entra codigo de projeto junto com a prova: teste-prova sozinho nao vai para o PR.
     if (!reviewable.some(p => changed.has(p)) && (proofFiles.size || lockFiles.size)) {
@@ -1208,8 +1303,10 @@ export async function runExternalAudit(request, deps) {
       rounds, changedFiles, files: resultFiles, baseSha, defaultBranch, verified: isVerified,
       proven: proven.map(pick), undecided: sortBySeverity(undecided), proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()],
       browser: { applicable: browserBefore.applicable, reason: browserBefore.reason || null, pages: browserBefore.pages.length },
-      commitMessage: `fix: correcoes provadas da auditoria Froc IA (${proven.length} defeitos com teste, ${changedFiles.length} arquivos)`,
-      report: buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified: isVerified, notes, proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()], browser: browserBefore }),
+      commitMessage: request.change
+        ? `feat: pedido do dono pelo Froc IA - ${request.change.instruction.replace(/[^\p{L}\p{N} ,.()-]/gu, '').slice(0, 72)}`
+        : `fix: correcoes provadas da auditoria Froc IA (${proven.length} defeitos com teste, ${changedFiles.length} arquivos)`,
+      report: (request.change ? `## Pedido do dono\n${request.change.instruction}\n\n## Plano\n${changePlan || '(sem plano)'}\n\n` : '') + buildReport({ sourceLabel, baseSha, plan, before, after, analysis, rounds, changedFiles, verified: isVerified, notes, proven: proven.map(pick), undecided, proofTests: [...proofFiles.values()], lockTests: [...lockFiles.values()], browser: browserBefore }),
       notes: [...(plan.notes || []), ...notes],
     };
   } finally {

@@ -19,6 +19,7 @@
     "test:ai": "vitest run tests/phase3_ai_engine.test.ts",
     "test:foundation": "vitest run tests/aiRequestOrchestrator.test.ts",
     "test:tools": "vitest run tests/toolExecutionService.test.ts",
+    "test:external-audit": "vitest run tests/externalAudit.test.ts tests/projetosPedidos.test.ts",
     "test:research-rag": "vitest run tests/researchAndRagEvidence.test.ts",
     "test:memory-durable": "vitest run tests/memoryControl.test.ts tests/memoryPrivacyAndContext.test.ts tests/durableExecutionService.test.ts",
     "test:site-factory": "vitest run tests/siteFactoryPipeline.test.ts tests/operationalObservability.test.ts",

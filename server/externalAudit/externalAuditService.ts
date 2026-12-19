@@ -47,6 +47,8 @@ export interface ExternalAuditDoc {
   source: { type: 'github'; owner: string; repo: string; ref: string | null; url: string } |
     { type: 'zip'; fileName: string; storagePath: string; sha256: string; sizeBytes: number };
   target: RepoRef | null;
+  /** Pedido específico do dono ("adicione…"): o executor faz exatamente isso em vez da auditoria completa. */
+  change?: { instruction: string; projectName: string | null } | null;
   createdAt: number;
   updatedAt: number;
   attempts: number;
@@ -210,14 +212,14 @@ export class ExternalAuditService {
     return { fileName: data.fileName, storagePath: data.storagePath, sha256: data.sha256, sizeBytes: data.sizeBytes };
   }
 
-  async create(input: { uid: string; tenantId: string; conversationId: string; source: ExternalAuditDoc['source']; target: RepoRef | null }): Promise<ExternalAuditDoc> {
+  async create(input: { uid: string; tenantId: string; conversationId: string; source: ExternalAuditDoc['source']; target: RepoRef | null; change?: ExternalAuditDoc['change'] }): Promise<ExternalAuditDoc> {
     if (!input.conversationId) throw new ExternalAuditError('conversation_required', 'Abra uma conversa para eu relatar a auditoria.');
     const id = this.newId();
     const now = this.now();
     const label = input.source.type === 'github' ? `${input.source.owner}/${input.source.repo}${input.source.ref ? ` (${input.source.ref})` : ''}` : input.source.fileName;
     const doc: ExternalAuditDoc = {
       id, uid: input.uid, tenantId: input.tenantId, conversationId: input.conversationId, status: 'queued', label,
-      source: input.source, target: input.target, createdAt: now, updatedAt: now, attempts: 0, lease: null, dispatch: null,
+      source: input.source, target: input.target, change: input.change || null, createdAt: now, updatedAt: now, attempts: 0, lease: null, dispatch: null,
       messageCount: 0, eventsPosted: 0, result: null, pr: null, merge: null, error: null,
     };
     await this.ref(id).set(doc);
@@ -387,8 +389,10 @@ export class ExternalAuditService {
         const opened = await openAuditPullRequest(api, {
           owner: target.owner, repo: target.repo, baseSha: doc.source.type === 'github' ? doc.result.baseSha : null,
           branch: doc.result.branch, files: stored.files, commitMessage: stored.commitMessage,
-          title: `Auditoria Froc IA: ${doc.result.changedFiles.length} correção(ões) em ${doc.label}`.slice(0, 200),
-          body: `${stored.report}\n\n---\nAberto pelo Froc IA a pedido do administrador. Revise e clique em Merge; depois diga "merge ok" na conversa.`,
+          title: (doc.change
+            ? `Pedido Froc IA: ${doc.change.instruction.replace(/\s+/g, ' ').slice(0, 120)}`
+            : `Auditoria Froc IA: ${doc.result.changedFiles.length} correção(ões) em ${doc.label}`).slice(0, 200),
+          body: `${doc.change ? `**Pedido do dono:** ${doc.change.instruction}\n\n` : ''}${stored.report}\n\n---\nAberto pelo Froc IA a pedido do administrador. Revise e clique em Merge; depois diga "merge ok" na conversa.`,
         });
         pr = { number: opened.number, url: opened.url, error: null, installUrl: null, at: this.now(), headSha: opened.headSha };
       } catch (error) {
