@@ -25,6 +25,8 @@ export interface ExternalAuditRunnerDeps {
   pollMs?: number;
   ciPollMs?: number;
   ciWaitMs?: number;
+  /** Baixa repositório privado com a credencial do Froc IA (o executor não tem senha). */
+  downloadRepository?: (owner: string, repo: string, ref: string | null) => Promise<{ zip: Buffer; sha: string } | null>;
 }
 
 const LEASE_MS = 190 * 60_000;
@@ -120,8 +122,20 @@ export class ExternalAuditRunner {
       return 'failed' as const;
     };
     let source: Record<string, unknown>;
+    let downloadedSha: string | null = null;
     if (doc.source.type === 'github') {
       source = { type: 'github', owner: doc.source.owner, repo: doc.source.repo, ref: doc.source.ref || null };
+      // Com a credencial do Froc IA, baixa aqui fora e entrega como ZIP: funciona com repositório privado.
+      // Sem credencial ou sem acesso, o executor tenta clonar sozinho (só repositório público).
+      try {
+        const downloaded = this.deps.downloadRepository ? await this.deps.downloadRepository(doc.source.owner, doc.source.repo, doc.source.ref || null) : null;
+        if (downloaded) {
+          source = { type: 'zip', zipBase64: downloaded.zip.toString('base64'), fileName: `${doc.source.repo}.zip` };
+          downloadedSha = downloaded.sha;
+        }
+      } catch (error) {
+        return fail(`não consegui baixar o repositório com a credencial do Froc IA: ${error instanceof Error ? error.message : 'erro desconhecido'}.`);
+      }
     } else {
       const zip = await this.service.getBlob(doc.source.storagePath);
       if (createHash('sha256').update(zip).digest('hex') !== doc.source.sha256) return fail('o ZIP guardado não confere com o arquivo enviado.');
@@ -169,7 +183,7 @@ export class ExternalAuditRunner {
       changedFiles: files.map((f: any) => String(f.path)).slice(0, 200),
       verified: payload.verified === true,
       checksAfter: Array.isArray(payload.checksAfter) ? payload.checksAfter.map(({ excerpt, ...rest }: any) => rest) : [],
-      baseSha: typeof payload.baseSha === 'string' && /^[a-f0-9]{40}$/.test(payload.baseSha) ? payload.baseSha : null,
+      baseSha: typeof payload.baseSha === 'string' && /^[a-f0-9]{40}$/.test(payload.baseSha) ? payload.baseSha : downloadedSha,
       branch, resultPath,
     };
     await ref.update({ status: 'completed', lease: null, result, error: null, updatedAt: this.service.now() });
