@@ -1,6 +1,6 @@
 import { artifactManifest, changedPatch, verifyArtifactFiles } from './patch-workspace.mjs';
 import { engineeringTask, generationInput } from './task-evidence.mjs';
-import { createEngineeringModelSession } from './engineering-model-session.mjs';
+import { createEngineeringModelSession, strongestProModel } from './engineering-model-session.mjs';
 import { installPreviewProtection, previewProtectionHeaders } from './preview-protection.mjs';
 import { registerProfessionalFactory } from './professional-factory.mjs';
 import { registerExternalAudit } from './external-audit.mjs';
@@ -60,6 +60,23 @@ registerExternalAudit(app, authenticate, sendSigned, {
   // A chave fica so neste processo; o projeto auditado roda como usuario 10001 sem ambiente herdado.
   generateContent: request => new GoogleGenAI({ apiKey: required('GEMINI_API_KEY') }).models.generateContent(request),
   model: () => process.env.ENGINEERING_MODEL || 'gemini-3.8-flash',
+  // Cerebro do engenheiro (investigar, provar, corrigir e fazer pedidos): o Gemini Pro mais novo da conta,
+  // pensando em modo profundo. Sem catalogo ou sem Pro, usa o modelo base. AUDIT_AGENT_MODEL fixa um modelo.
+  agentModel: async () => {
+    if (process.env.AUDIT_AGENT_MODEL?.trim()) return process.env.AUDIT_AGENT_MODEL.trim();
+    const base = process.env.ENGINEERING_MODEL || 'gemini-3.8-flash';
+    try {
+      const rows = [];
+      const pager = await new GoogleGenAI({ apiKey: required('GEMINI_API_KEY') }).models.list({ config: { pageSize: 100, httpOptions: { timeout: 10_000, retryOptions: { attempts: 1 } } } });
+      for await (const row of pager) { rows.push(row); if (rows.length >= 200) break; }
+      const chosen = strongestProModel(rows, base);
+      console.log('[external-audit:agent-model]', JSON.stringify({ chosen, base }));
+      return chosen;
+    } catch (error) {
+      console.log('[external-audit:agent-model]', JSON.stringify({ chosen: base, catalog: 'unavailable', status: error?.status || null }));
+      return base;
+    }
+  },
   // Teste no navegador de verdade do build do projeto auditado.
   chromium,
   // Revisor de outra empresa (Claude) quando a chave existir; senao o Gemini (REVIEW_MODEL, se definido).

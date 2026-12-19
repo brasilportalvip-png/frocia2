@@ -37,3 +37,17 @@ export function createEngineeringModelSession({ preferred, fallbacks = '', listM
     },
   };
 }
+
+/**
+ * O Gemini mais forte para escrever codigo: o "pro" estavel de versao mais alta que gera conteudo e
+ * aceita respostas longas. Sem catalogo (ou sem pro), fica com o modelo base.
+ */
+export function strongestProModel(rows, fallback) {
+  const ids = [...new Set((rows || []).filter(row => Array.isArray(row?.supportedActions) && row.supportedActions.includes('generateContent') &&
+    (!row.outputTokenLimit || row.outputTokenLimit >= 65536)).map(row => modelId(row.name)).filter(id => id && structuredEngineeringModel(id)))];
+  const pro = ids.filter(id => /-pro(?:-preview(?:-[0-9-]+)?)?$/i.test(id));
+  if (!pro.length) return fallback;
+  const version = id => Number((id.match(/^gemini-(\d+(?:\.\d+)?)/i) || [])[1] || 0);
+  pro.sort((a, b) => version(b) - version(a) || Number(/preview/i.test(a)) - Number(/preview/i.test(b)) || b.localeCompare(a));
+  return pro[0];
+}
