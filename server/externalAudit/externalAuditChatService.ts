@@ -23,7 +23,7 @@ import {
   parseScheduleCommand,
 } from '../../shared/externalAuditIntent.js';
 import { formatAuditStarted, formatChangeStarted } from './externalAuditMessages.js';
-import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, isReadinessCheck, parseProjectCommand, type ProjectRef } from '../../shared/projectIntent.js';
+import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, isReadinessCheck, parseProjectCommand, type ProjectRef, parseTextSwap } from '../../shared/projectIntent.js';
 import { formatLiveCheck, liveSiteCheck, ProjectRegistry } from './projectRegistry.js';
 import { hasWriteCredentialConfigured } from './githubPullRequest.js';
 
@@ -246,13 +246,12 @@ export async function projectConversationReply(service: ExternalAuditService, pa
     if (access.ok === false) return `⛔ **Ainda não posso fazer pedidos em ${project.name}** (\`${project.owner}/${project.repo}\`): ${access.reason}\n\nNão comecei nada e nenhum crédito foi gasto. Depois de liberar, repita o pedido.`;
     const instruction = changeInstruction(prompt);
     await registry.savePending(params.uid, params.conversationId, project, instruction);
+    const quick = parseTextSwap(instruction);
+    const what = quick ? `trocar **"${quick.from}"** por **"${quick.to}"**` : `> ${instruction}`;
     return [
-      `Entendi o pedido para **${project.name}** (\`${project.owner}/${project.repo}\`):`,
-      `> ${instruction}`,
+      `**${project.name}:** ${quick ? what : `\n${what}`}`,
       '',
-      'Vou baixar o projeto no executor isolado, planejar, escrever um teste do pedido quando der, fazer a mudança, rodar instalação, tipos, testes e build, passar no revisor e abrir o Pull Request. Leva de 20 a 90 minutos e você só clica em Merge no fim.',
-      '',
-      'Se estiver certo, responda **"pode começar"**. Para desistir: **"cancela o pedido"**. (O pedido fica guardado por 30 minutos.)',
+      `${quick ? 'Leva poucos minutos.' : 'Leva de 20 a 90 minutos.'} Responda **"pode começar"** (ou **"cancela o pedido"**).`,
     ].join('\n');
   }
   return null;

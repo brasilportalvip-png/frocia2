@@ -124,3 +124,14 @@ export function isReadinessCheck(text: string): boolean {
 export function isProjectConversationMessage(text: string): boolean {
   return Boolean(parseProjectCommand(text)) || isChangeConfirm(text) || isChangeCancel(text) || isReadinessCheck(text);
 }
+
+/**
+ * Pedido simples de troca de texto (troque "X" por "Y", e nada mais): o executor faz direto, sem IA.
+ * Mesma regra do parseTextSwap do executor (worker/external-audit.mjs); os testes conferem que batem.
+ */
+export function parseTextSwap(instruction: string): { from: string; to: string } | null {
+  const text = String(instruction || '').replace(/\s+/g, ' ').trim();
+  const m = text.match(/^(?:[^"“”]{0,80}?,\s*)?(?:por favor,?\s*)?(?:troque|troca|trocar|substitua|substituir|mude|mudar|altere|alterar|corrija|corrigir|edite|editar)\b(?:\s+(?:o|a|os|as)?\s*(?:texto|frase|título|titulo|palavra|nome|telefone|preço|preco|link|botão|botao))?\s*(?:de\s+)?["“]([^"“”]{1,300})["”]\s*(?:por|para|pra|->|→)\s*["“]([^"“”]{0,300})["”]\s*[.!]?$/i);
+  if (!m || m[1] === m[2]) return null;
+  return { from: m[1], to: m[2] };
+}

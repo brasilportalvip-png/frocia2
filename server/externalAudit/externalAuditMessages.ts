@@ -191,21 +191,22 @@ function formatChangeFinished(input: {
 }
 
 export function formatChangeStarted(projectName: string, label: string, instruction: string, dispatchOk: boolean, dispatchMessage: string): string {
-  return [
-    `Certo. Vou fazer o pedido em **${projectName}** (\`${label}\`):`,
-    `> ${instruction}`,
-    '',
-    'Do jeito que um engenheiro faria:',
-    '1. baixar o projeto no executor isolado e rodar instalação, tipos, testes e build;',
-    '2. ler o código e planejar quais arquivos mudar;',
-    '3. escrever um teste do pedido (falha antes, passa depois) quando der;',
-    '4. fazer a mudança e rodar tudo de novo — se quebrar algo, desfaço;',
-    '5. passar no revisor independente e abrir o Pull Request para você só clicar em Merge.',
-    '',
-    dispatchOk
-      ? 'Já acionei o executor. Vou escrevendo o andamento aqui.'
-      : `O pedido está na fila, mas não consegui acionar o executor agora (${dispatchMessage}). Ele roda sozinho de hora em hora e eu escrevo aqui quando começar.`,
-  ].join('\n');
+  return dispatchOk
+    ? `⏳ Fazendo em **${projectName}**. Te aviso aqui quando o Pull Request estiver pronto para o Merge.`
+    : `O pedido está na fila, mas não consegui acionar o executor agora (${dispatchMessage}). Ele roda sozinho de hora em hora e eu aviso aqui quando terminar.`;
+}
+
+/**
+ * Pedido do dono: UMA mensagem no fim, já com o PR e o CI (em vez de um relatório por etapa).
+ * Os detalhes (testes, arquivos, observações) ficam na descrição do PR.
+ */
+export function formatChangeReady(input: { label: string; prNumber: number | null; prUrl: string | null; changedFiles: string[];
+  ci: { failed: string[]; timedOut: boolean; hasCi: boolean; previewUrl: string | null } }): string {
+  const files = `${input.changedFiles.length} arquivo(s): ${input.changedFiles.slice(0, 6).map(f => `\`${f}\``).join(', ')}${input.changedFiles.length > 6 ? '…' : ''}`;
+  const preview = input.ci.previewUrl ? `\nPreview: ${input.ci.previewUrl}` : '';
+  if (input.ci.failed.length) return `❌ **PR #${input.prNumber} pronto, mas o CI falhou** (${input.ci.failed.join(', ')}). **Não dê Merge.** ${input.prUrl}`;
+  const wait = input.ci.timedOut ? ' O CI ainda está rodando: dê Merge quando ficar verde no GitHub.' : '';
+  return `✅ **Pronto: PR #${input.prNumber}** — ${input.prUrl}\n${files}${preview}\n\nPode dar **Merge** e me dizer **"merge ok"**.${wait}`;
 }
 
 export function formatAuditFailed(label: string, message: string): string {
