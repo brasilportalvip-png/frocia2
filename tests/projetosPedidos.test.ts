@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { createZip, runExternalAudit, validateAuditRequest } from '../worker/external-audit.mjs';
 import { run } from '../worker/sandbox-process.mjs';
 import { ExternalAuditService, type DbLike } from '../server/externalAudit/externalAuditService.js';
-import { externalAuditReply, projectConversationReply } from '../server/externalAudit/externalAuditChatService.js';
+import { externalAuditReply, projectConversationReply, setWriteCredentialConfigured } from '../server/externalAudit/externalAuditChatService.js';
 import { DEFAULT_PROJECTS, formatLiveCheck, liveSiteCheck, safeSiteUrl } from '../server/externalAudit/projectRegistry.js';
 import { formatAuditEvent, formatAuditFinished } from '../server/externalAudit/externalAuditMessages.js';
 import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, parseProjectCommand, type ProjectRef } from '../shared/projectIntent.js';
@@ -66,12 +66,15 @@ function fakeGithub() {
   return { api, calls };
 }
 
-function makeService() {
+function makeService(denied: string[] = []) {
   const { db, rows } = memoryDb();
   const github = fakeGithub();
   let clock = 1_000_000; let n = 0; let dispatches = 0;
   const service = new ExternalAuditService({ db, dispatch: async () => { dispatches++; return { success: true, message: 'ok' }; }, now: () => (clock += 1000),
-    writeApi: async () => github.api, newId: () => `auditid${String(++n).padStart(3, '0')}` });
+    writeApi: async (owner: string, repo: string) => {
+      if (denied.includes(repo)) throw new Error(`não tenho permissão de escrita em ${owner}/${repo}. Instale o GitHub App do Froc IA nesse repositório.`);
+      return github.api;
+    }, newId: () => `auditid${String(++n).padStart(3, '0')}` });
   return { service, rows, github, dispatches: () => dispatches, advance: (ms: number) => { clock += ms; } };
 }
 const admin = { role: 'admin', uid: 'admin1', tenantId: 't1', conversationId: 'conv1', hasAttachments: false };
@@ -132,6 +135,7 @@ describe('Projetos do dono: entender a conversa', () => {
     expect(isAuditConversationMessage('pode começar')).toBe(true);
     expect(isAuditConversationMessage('cancela o pedido')).toBe(true);
     expect(isAuditConversationMessage('projeto Froc X: site https://froc-x-uber.vercel.app')).toBe(true);
+    expect(isAuditConversationMessage('teste de prontidão')).toBe(true);
     expect(isAuditConversationMessage('olá, tudo bem?')).toBe(false);
   });
 
@@ -184,6 +188,39 @@ describe('Projetos do dono: pela conversa', () => {
     expect(await ask(service, 'pode começar')).toBeNull();
     expect(rows.get('external_audits')?.size || 0).toBe(0);
     expect(await ask(service, 'no Froc X, mude a cor do botão de chamar corrida para verde')).toMatch(/preciso do repositório no GitHub/);
+  });
+
+  it('sem permissão de abrir PR no repositório: avisa antes e não gasta crédito', async () => {
+    setWriteCredentialConfigured(() => true);
+    const { service, rows, dispatches } = makeService(['Froc-Rota-Turismo']);
+    const reply = await ask(service, 'no Froc Rota, adicione a wemobi como parceira de ônibus');
+    expect(reply).toMatch(/Ainda não posso fazer pedidos em Froc Rota Turismo/);
+    expect(reply).toMatch(/Instale o GitHub App do Froc IA/);
+    expect(reply).toMatch(/nenhum crédito foi gasto/);
+    expect(await ask(service, 'pode começar')).toBeNull();
+    expect(rows.get('external_audits')?.size || 0).toBe(0);
+    expect(dispatches()).toBe(0);
+  });
+
+  it('servidor sem credencial própria do GitHub (ela fica no executor): não bloqueia o pedido à toa', async () => {
+    setWriteCredentialConfigured(() => false);
+    const { service } = makeService(['Froc-Rota-Turismo']);
+    expect(await ask(service, 'no Froc Rota, adicione a wemobi como parceira de ônibus')).toMatch(/Entendi o pedido/);
+    const sites = (async () => new Response('ok', { status: 200 })) as unknown as typeof fetch;
+    expect(await projectConversationReply(service, { uid: 'admin1', tenantId: 't1', conversationId: 'conv1', prompt: 'teste de prontidão' }, sites))
+      .toMatch(/⚠️ \*\*Froc Rota Turismo\*\* — repositório cadastrado; não consigo conferir daqui/);
+    setWriteCredentialConfigured(() => true);
+  });
+
+  it('teste de prontidão: mostra quais projetos podem receber pedidos, sem usar a IA', async () => {
+    const { service } = makeService(['Portal-Vip-Brasil']);
+    const sites = (async (url: string) => new Response('ok', { status: String(url).includes('froc-x-uber') ? 500 : 200 })) as unknown as typeof fetch;
+    const reply = await projectConversationReply(service, { uid: 'admin1', tenantId: 't1', conversationId: 'conv1', prompt: 'está tudo pronto para os pedidos?' }, sites);
+    expect(reply).toMatch(/Prontidão para pedidos \(não gasta crédito de IA\)/);
+    expect(reply).toMatch(/✅ \*\*Froc Rota Turismo\*\* — pode receber pedidos/);
+    expect(reply).toMatch(/❌ \*\*Portal Vip Brasil\*\* — \*\*sem permissão de abrir PR\*\*/);
+    expect(reply).toMatch(/Froc X\*\* — sem repositório cadastrado.*site NÃO respondeu/);
+    expect(reply).toMatch(/Corrija os ❌/);
   });
 
   it('pedido com link de um repositório fora da lista também vale', async () => {

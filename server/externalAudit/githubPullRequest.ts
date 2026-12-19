@@ -114,6 +114,11 @@ export async function branchPullRequestState(api: GithubApi, owner: string, repo
  * Credencial com escrita no repositório auditado: primeiro o GitHub App do Froc IA
  * (instalação naquele repositório), depois um token configurado no ambiente.
  */
+/** Este servidor tem alguma credencial para escrever no GitHub (GitHub App ou token)? */
+export function hasWriteCredentialConfigured(): boolean {
+  return GithubAppService.isConfigured() || ['EXTERNAL_AUDIT_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GITHUB_APP_TOKEN'].some(name => Boolean(process.env[name]?.trim()));
+}
+
 export async function resolveRepositoryWriteApi(owner: string, repo: string, fetcher: typeof fetch = fetch): Promise<GithubApi> {
   const reasons: string[] = [];
   if (GithubAppService.isConfigured()) {
