@@ -758,6 +758,19 @@ export function testRuns(output, testPaths, id, projectTests = []) {
   return !listsFiles;
 }
 
+/**
+ * Agente engenheiro: usa o Gemini mais forte (deps.agentModel, ex.: o Pro mais novo) pensando em modo profundo.
+ * Se o Pro falhar (cota, erro do provedor), refaz a mesma tarefa com o modelo base, sem perder a etapa.
+ */
+export async function runEngineerAgent(deps, model, options) {
+  const strong = deps.agentModel || model;
+  const base = { generateContent: deps.generateContent, wait: deps.wait, ...options, onStep: step => deps.onDiagnostic?.({ event: 'agent_step', ...step }) };
+  const out = await runAgent({ ...base, model: strong, deep: strong !== model || Boolean(deps.deepThinking) });
+  if (out.finished || strong === model || !/Gemini falhou/.test(String(out.error || ''))) return out;
+  deps.onDiagnostic?.({ event: 'agent_model_fallback', from: strong, to: model, error: out.error });
+  return runAgent({ ...base, model });
+}
+
 /** Onde o arquivo alterado e usado (para o revisor ver como o componente/funcao e chamado). */
 export async function callersOf(root, file, projectFiles, readText, max = 3) {
   const stem = String(file).split('/').pop().replace(/\.[^.]+$/, '');
@@ -816,6 +829,8 @@ export async function runExternalAudit(request, deps) {
   const fileOwnership = deps.fileOwnership || (p => fs.lchown(p, 10001, 10001));
   const emit = deps.emit || (() => {});
   const model = deps.model || 'gemini-3.8-flash';
+  // Cerebro do engenheiro: resolvido uma vez por auditoria (ex.: o Gemini Pro mais novo da conta).
+  if (typeof deps.agentModel === 'function') deps = { ...deps, agentModel: await Promise.resolve().then(() => deps.agentModel()).catch(() => null) };
   const cleanup = deps.cleanup || killSandboxProcesses;
   const notes = [];
   // Reserva 30 min antes do limite do executor para revisar, conferir e entregar o que ja ficou pronto.
@@ -875,6 +890,7 @@ export async function runExternalAudit(request, deps) {
     };
 
     // 3. Regras do dono e do projeto (lidas antes de qualquer mudanca) e achados com evidencia
+    if (deps.agentModel && deps.agentModel !== model) notes.push(`O código foi escrito pelo ${deps.agentModel} (o Gemini mais forte disponível, pensando em modo profundo); os achados vieram do ${model}.`);
     const rules = { dono: [...(request.change ? CHANGE_OWNER_RULES : OWNER_RULES), ...(request.ownerRules || []).map(r => `Regra do dono para este projeto: ${r}`)], projeto: [] };
     for (const p of ruleFileCandidates(files)) {
       const content = await readProjectText(root, p, 200_000);
@@ -989,8 +1005,7 @@ export async function runExternalAudit(request, deps) {
       // Agente com ferramentas: investiga, prova rodando o teste, trava o comportamento e corrige rodando.
       const readText = p => readProjectText(root, p, 1_000_000);
       const toolsFor = writable => buildTools({ root, files, readText, writeFile: writeTracked, runner, testScript, writable, cleanup });
-      const agent = options => runAgent({ generateContent: deps.generateContent, model, wait: deps.wait, ...options,
-        onStep: step => deps.onDiagnostic?.({ event: 'agent_step', ...step }) });
+      const agent = options => runEngineerAgent(deps, model, options);
       const typecheckCheck = plan.checks.find(c => c.id === 'typecheck');
       /** Erros de tipo que citam este arquivo (o teste novo precisa compilar no projeto). */
       const allDeps = (() => { try { const pkg = JSON.parse(pkgOriginal || '{}'); return { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }; } catch { return {}; } })();
@@ -1137,8 +1152,7 @@ export async function runExternalAudit(request, deps) {
       const pedido = { id: 'PEDIDO', severity: 'alta', title: instruction.slice(0, 140), file: null, line: null };
       const readText = p => readProjectText(root, p, 1_000_000);
       const toolsFor = writable => buildTools({ root, files, readText, writeFile: writeTracked, runner, testScript, writable, cleanup });
-      const agent = options => runAgent({ generateContent: deps.generateContent, model, wait: deps.wait, ...options,
-        onStep: step => deps.onDiagnostic?.({ event: 'agent_step', ...step }) });
+      const agent = options => runEngineerAgent(deps, model, options);
       const isTestPath = p => /(?:^|\/)(?:tests?|__tests__|e2e|playwright|cypress)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p);
       const planOut = await agent({ system: CHANGE_PLAN_SYSTEM, finish: CHANGE_PLAN_FINISH, tools: toolsFor({}).tools, maxSteps: 30,
         task: JSON.stringify({ pedido: instruction, regras: rules, projeto: { tipo: plan.kind, notas: plan.notes },

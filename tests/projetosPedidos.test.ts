@@ -14,6 +14,9 @@ import { formatAuditEvent, formatAuditFinished } from '../server/externalAudit/e
 import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, parseProjectCommand, type ProjectRef } from '../shared/projectIntent.js';
 import { isAuditConversationMessage } from '../shared/externalAuditIntent.js';
 import type { GithubApi } from '../server/externalAudit/githubPullRequest.js';
+import { deepThinkingConfig } from '../worker/external-audit-agent.mjs';
+import { strongestProModel } from '../worker/engineering-model-session.mjs';
+import { runEngineerAgent } from '../worker/external-audit.mjs';
 
 // ---------------------------------------------------------------- banco em memória (mesma forma do Firestore Admin)
 function memoryDb() {
@@ -420,5 +423,47 @@ describe('Conferir o site no ar', () => {
     const result = await liveSiteCheck({ name: 'X', siteUrl: 'http://127.0.0.1', androidPackage: null }, f);
     expect(result.problems).toBe(1);
     expect(seen).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- cérebro do engenheiro: o Gemini mais forte
+describe('Executor com o Gemini mais forte como engenheiro', () => {
+  const row = (name: string, extra: any = {}) => ({ name: `models/${name}`, supportedActions: ['generateContent'], outputTokenLimit: 65536, ...extra });
+
+  it('escolhe o Gemini Pro estável de versão mais alta; sem Pro, fica com o modelo base', () => {
+    expect(strongestProModel([row('gemini-3.8-flash'), row('gemini-3.5-pro'), row('gemini-3.8-pro'), row('gemini-3.9-pro-preview')], 'gemini-3.8-flash')).toBe('gemini-3.9-pro-preview');
+    expect(strongestProModel([row('gemini-3.8-pro-preview'), row('gemini-3.8-pro')], 'base')).toBe('gemini-3.8-pro');
+    expect(strongestProModel([row('gemini-3.8-pro', { supportedActions: ['embedContent'] }), row('gemini-3.8-pro-image'), row('gemini-3.8-flash')], 'gemini-3.8-flash')).toBe('gemini-3.8-flash');
+    expect(strongestProModel([row('gemini-3.8-pro', { outputTokenLimit: 8192 })], 'base')).toBe('base');
+    expect(strongestProModel([], 'base')).toBe('base');
+  });
+
+  it('pensa em modo profundo (HIGH) nas tarefas de engenharia', () => {
+    expect(deepThinkingConfig('gemini-3.8-pro', true)).toEqual({ thinkingLevel: 'HIGH' });
+    expect(deepThinkingConfig('gemini-3.8-flash', false)).toEqual({ thinkingLevel: 'LOW' });
+    expect(deepThinkingConfig('gemini-2.5-pro', true)).toEqual({ thinkingBudget: 16384 });
+  });
+
+  it('se o Pro falhar (cota/erro do provedor), refaz a mesma tarefa com o modelo base', async () => {
+    const used: Array<{ model: string; thinking: any }> = [];
+    const call = (name: string, args: any) => ({ candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ functionCall: { name, args } }] } }] });
+    const generateContent = async (req: any) => {
+      used.push({ model: req.model, thinking: req.config.thinkingConfig });
+      if (req.model === 'gemini-3.8-pro') throw Object.assign(new Error('quota'), { status: 429 });
+      return call('fim', { ok: true });
+    };
+    const out = await runEngineerAgent({ generateContent, agentModel: 'gemini-3.8-pro', wait: async () => undefined }, 'gemini-3.8-flash',
+      { system: 's', task: 't', tools: {}, finish: { name: 'fim', description: 'f', parameters: { type: 'OBJECT', properties: {} } } });
+    expect(out).toMatchObject({ finished: true, result: { ok: true } });
+    expect(used.filter(u => u.model === 'gemini-3.8-pro').length).toBe(3);
+    expect(used.filter(u => u.model === 'gemini-3.8-pro').every(u => u.thinking?.thinkingLevel === 'HIGH')).toBe(true);
+    expect(used.at(-1)).toEqual({ model: 'gemini-3.8-flash', thinking: { thinkingLevel: 'LOW' } });
+  });
+
+  it('o executor escolhe o cérebro uma vez por auditoria e diz no relatório quem escreveu o código', async () => {
+    const server = readFileSync(new URL('../worker/server.mjs', import.meta.url), 'utf8');
+    expect(server).toMatch(/agentModel: async \(\) => \{/);
+    expect(server).toMatch(/strongestProModel\(rows, base\)/);
+    expect(server).not.toMatch(/anthropicGenerateContent/);
   });
 });

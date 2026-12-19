@@ -116,17 +116,24 @@ export function buildTools({ root, files, readText, writeFile, runner, testScrip
   return { tools, written };
 }
 
+export function deepThinkingConfig(model, deep) {
+  const base = patchThinkingConfig(model);
+  if (!deep || !base) return base;
+  return base.thinkingLevel ? { thinkingLevel: 'HIGH' } : { thinkingBudget: 16_384 };
+}
+
 /**
  * Loop do agente com chamadas de funcao do Gemini. Termina quando ele chama `finish`
  * (resultado estruturado) ou quando acaba o limite de passos.
  */
-export async function runAgent({ generateContent, model, system, task, tools, finish, maxSteps = 20, onStep = () => {}, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
+export async function runAgent({ generateContent, model, system, task, tools, finish, maxSteps = 20, deep = false, onStep = () => {}, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
   const declarations = [...Object.values(tools).map(t => t.decl), finish];
   const contents = [{ role: 'user', parts: [{ text: task }] }];
   let rejected = 0; let errors = 0;
   for (let step = 1; step <= maxSteps; step++) {
     compactHistory(contents);
-    const thinkingConfig = rejected ? undefined : patchThinkingConfig(model);
+    // deep: tarefa de engenharia no modelo forte pensa mais (HIGH); se o provedor recusar, segue sem.
+    const thinkingConfig = rejected ? undefined : deepThinkingConfig(model, deep);
     let response;
     try {
       response = await generateContent({
