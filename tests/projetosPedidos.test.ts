@@ -10,6 +10,9 @@ import { run } from '../worker/sandbox-process.mjs';
 import { ExternalAuditService, type DbLike } from '../server/externalAudit/externalAuditService.js';
 import { externalAuditReply, projectConversationReply, setWriteCredentialConfigured } from '../server/externalAudit/externalAuditChatService.js';
 import { DEFAULT_PROJECTS, formatLiveCheck, liveSiteCheck, safeSiteUrl } from '../server/externalAudit/projectRegistry.js';
+import { ExternalAuditRunner } from '../server/externalAudit/externalAuditRunner.js';
+import { downloadRepositoryZip } from '../server/externalAudit/githubPullRequest.js';
+import { createHmac } from 'node:crypto';
 import { formatAuditEvent, formatAuditFinished } from '../server/externalAudit/externalAuditMessages.js';
 import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, parseProjectCommand, type ProjectRef } from '../shared/projectIntent.js';
 import { isAuditConversationMessage } from '../shared/externalAuditIntent.js';
@@ -502,5 +505,61 @@ describe('Executor com o Gemini mais forte como engenheiro', () => {
     expect(server).toMatch(/agentModel: async \(\) => \{/);
     expect(server).toMatch(/strongestProModel\(rows, base\)/);
     expect(server).not.toMatch(/anthropicGenerateContent/);
+  });
+});
+
+// ---------------------------------------------------------------- repositório privado
+describe('Repositório privado: baixado com a credencial do Froc IA e entregue ao executor como ZIP', () => {
+  it('baixa o commit exato com o token (sem token, não tenta)', async () => {
+    const seen: string[] = [];
+    const sha = 'b'.repeat(40);
+    const fetcher = (async (url: string, init: any) => {
+      seen.push(`${init?.headers?.Authorization || 'sem-token'} ${url}`);
+      if (String(url).endsWith('/repos/dono/privado')) return new Response('{}', { status: 200 });
+      if (String(url).includes('/commits/HEAD')) return new Response(JSON.stringify({ sha }), { status: 200 });
+      if (String(url).endsWith(`/zipball/${sha}`)) return new Response(new Uint8Array([80, 75, 3, 4]), { status: 200 });
+      return new Response('{}', { status: 404 });
+    }) as unknown as typeof fetch;
+    const before = process.env.EXTERNAL_AUDIT_GITHUB_TOKEN;
+    delete process.env.EXTERNAL_AUDIT_GITHUB_TOKEN; delete process.env.GITHUB_TOKEN; delete process.env.GITHUB_APP_TOKEN;
+    expect(await downloadRepositoryZip('dono', 'privado', null, fetcher)).toBeNull();
+    expect(seen).toEqual([]);
+    process.env.EXTERNAL_AUDIT_GITHUB_TOKEN = 'tok-teste';
+    try {
+      const got = await downloadRepositoryZip('dono', 'privado', null, fetcher);
+      expect(got?.sha).toBe(sha);
+      expect([...got!.zip]).toEqual([80, 75, 3, 4]);
+      expect(seen.every(l => l.startsWith('Bearer tok-teste '))).toBe(true);
+      await expect(downloadRepositoryZip('dono', 'privado', null, fetcher, 2)).rejects.toThrow(/limite/);
+    } finally {
+      if (before === undefined) delete process.env.EXTERNAL_AUDIT_GITHUB_TOKEN; else process.env.EXTERNAL_AUDIT_GITHUB_TOKEN = before;
+    }
+  });
+
+  it('o executor recebe o projeto como ZIP (sem credencial) e o PR usa o commit baixado', async () => {
+    const secret = 's'.repeat(40);
+    const sign = (raw: string) => `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+    const { service, rows, github } = makeService();
+    await ask(service, 'no Froc Rota, troque o texto "Prefere ir de ônibus?" por "Prefere viajar de ônibus?"');
+    await ask(service, 'pode começar');
+    const [doc] = [...rows.get('external_audits')!.values()];
+    let sent: any = null; let nonce = '';
+    const fetcher = (async (_url: string, init: any) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (body) { sent = body; nonce = body.nonce; }
+      const payload = body ? { status: 'running', jobId: 'job1', nonce, auditId: doc.id, events: [] }
+        : { status: 'completed', nonce, auditId: doc.id, events: [], summary: 'ok', files: [{ path: 'src/a.tsx', content: 'x' }], checksAfter: [], verified: true, report: 'r', commitMessage: 'feat: pedido' };
+      const raw = JSON.stringify(payload);
+      return new Response(raw, { status: 200, headers: { 'x-frocia-worker-signature': sign(raw) } });
+    }) as unknown as typeof fetch;
+    const runner = new ExternalAuditRunner({ service, workerUrl: 'http://w', workerToken: 't', signingSecret: secret, fetch: fetcher, sleep: async () => undefined, log: () => undefined,
+      ciWaitMs: 0, downloadRepository: async (owner, repo) => (owner === 'brasilportalvip-png' && repo === 'Froc-Rota-Turismo' ? { zip: Buffer.from('ZIPDATA'), sha: 'c'.repeat(40) } : null) });
+    await runner.drain(Date.now() + 60 * 60_000);
+    expect(sent.source).toEqual({ type: 'zip', zipBase64: Buffer.from('ZIPDATA').toString('base64'), fileName: 'Froc-Rota-Turismo.zip' });
+    expect(JSON.stringify(sent)).not.toMatch(/tok|Bearer/);
+    expect(sent.change.instruction).toMatch(/Prefere viajar de ônibus/);
+    const saved = [...rows.get('external_audits')!.values()][0];
+    expect(saved.result.baseSha).toBe('c'.repeat(40));
+    expect(github.calls.some(c => c.method === 'POST' && c.path.endsWith('/pulls'))).toBe(true);
   });
 });

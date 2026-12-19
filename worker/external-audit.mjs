@@ -1375,7 +1375,7 @@ export function registerExternalAudit(app, authenticate, sendSigned, deps) {
 export function auditErrorMessage(error) {
   const code = String(error?.message || '');
   const known = {
-    git_failed: 'Não consegui baixar o repositório. Confira se ele é público e se o link está certo.',
+    git_failed: 'Não consegui baixar o repositório. Se ele é privado, o GitHub App do Froc IA precisa estar instalado nele (GitHub → Settings → GitHub Apps); se é público, confira o link.',
     zip_invalid: 'O ZIP está corrompido ou não é um ZIP.',
     zip_too_large: 'O ZIP passou do limite.',
     zip_unpacked_too_large: 'O projeto descompactado passou de 160 MB.',

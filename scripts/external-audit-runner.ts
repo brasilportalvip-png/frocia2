@@ -1,4 +1,5 @@
 import { appendFile } from 'node:fs/promises';
+import { downloadRepositoryZip } from '../server/externalAudit/githubPullRequest.js';
 import { adminDb } from '../server/lib/firebaseAdmin.js';
 import { ExternalAuditRunner } from '../server/externalAudit/externalAuditRunner.js';
 import { ExternalAuditService, type DbLike } from '../server/externalAudit/externalAuditService.js';
@@ -15,6 +16,8 @@ const runner = new ExternalAuditRunner({
   workerUrl: process.env.SELF_EVOLUTION_WORKER_URL || 'http://127.0.0.1:8080',
   workerToken: process.env.SELF_EVOLUTION_WORKER_TOKEN || '',
   signingSecret: process.env.SELF_EVOLUTION_WORKER_SIGNING_SECRET || '',
+  // Repositório privado: baixa com o GitHub App do Froc IA e entrega ao executor como ZIP.
+  downloadRepository: (owner, repo, ref) => downloadRepositoryZip(owner, repo, ref),
 });
 
 if (process.argv.includes('--check')) {

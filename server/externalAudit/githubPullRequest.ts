@@ -114,6 +114,51 @@ export async function branchPullRequestState(api: GithubApi, owner: string, repo
  * Credencial com escrita no repositório auditado: primeiro o GitHub App do Froc IA
  * (instalação naquele repositório), depois um token configurado no ambiente.
  */
+/**
+ * Repositório PRIVADO: o executor isolado não tem senha e não consegue clonar. Quem tem a credencial
+ * (GitHub App do Froc IA ou token) baixa o projeto aqui fora e entrega ao executor como ZIP, com o commit
+ * exato. A credencial nunca entra no executor nem no projeto. Devolve null se não houver credencial/acesso.
+ */
+export async function downloadRepositoryZip(owner: string, repo: string, ref: string | null, fetcher: typeof fetch = fetch,
+  maxBytes = 24 * 1024 * 1024): Promise<{ zip: Buffer; sha: string } | null> {
+  const token = await repositoryReadToken(owner, repo, fetcher);
+  if (!token) return null;
+  const api = githubApi(token, fetcher);
+  const commit = await api('GET', `${repoPath(owner, repo)}/commits/${encodeURIComponent(ref || 'HEAD')}`);
+  const sha = typeof commit.json?.sha === 'string' && /^[a-f0-9]{40}$/.test(commit.json.sha) ? commit.json.sha : null;
+  if (commit.status !== 200 || !sha) return null;
+  const response = await fetcher(`https://api.github.com${repoPath(owner, repo)}/zipball/${sha}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'froc-ia-external-audit' },
+    redirect: 'follow', signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) return null;
+  const length = Number(response.headers.get('content-length') || 0);
+  if (length > maxBytes) throw new Error(`o projeto compactado tem ${Math.round(length / 1048576)} MB (limite ${Math.round(maxBytes / 1048576)} MB)`);
+  const zip = Buffer.from(await response.arrayBuffer());
+  if (zip.length > maxBytes) throw new Error(`o projeto compactado tem ${Math.round(zip.length / 1048576)} MB (limite ${Math.round(maxBytes / 1048576)} MB)`);
+  return { zip, sha };
+}
+
+/** Token que consegue LER o repositório (GitHub App instalado nele ou token com acesso). */
+async function repositoryReadToken(owner: string, repo: string, fetcher: typeof fetch): Promise<string | null> {
+  if (GithubAppService.isConfigured()) {
+    try {
+      const installation = await GithubAppService.inspectRepositoryInstallation(owner, repo);
+      const access = await GithubAppService.installationToken(installation.installationId);
+      if (access.permissions.contents === 'read' || access.permissions.contents === 'write') return access.token;
+    } catch {
+      // sem instalação neste repositório: tenta os tokens abaixo
+    }
+  }
+  for (const name of ['EXTERNAL_AUDIT_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GITHUB_APP_TOKEN']) {
+    const token = process.env[name]?.trim();
+    if (!token) continue;
+    const res = await githubApi(token, fetcher)('GET', repoPath(owner, repo)).catch(() => ({ status: 0, json: null }));
+    if (res.status === 200) return token;
+  }
+  return null;
+}
+
 /** Este servidor tem alguma credencial para escrever no GitHub (GitHub App ou token)? */
 export function hasWriteCredentialConfigured(): boolean {
   return GithubAppService.isConfigured() || ['EXTERNAL_AUDIT_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GITHUB_APP_TOKEN'].some(name => Boolean(process.env[name]?.trim()));
