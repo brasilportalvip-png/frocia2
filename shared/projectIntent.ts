@@ -114,7 +114,13 @@ export function isLiveCheckRequest(text: string): boolean {
   return n.split(' ').length <= 25 && (LIVE_CHECK.test(n) || /\besta no ar\b|\bentrou no ar\b|\bsubiu\b/.test(n));
 }
 
+/** "teste de prontidão", "está tudo pronto para os pedidos?": confere acessos sem gastar crédito de IA. */
+export function isReadinessCheck(text: string): boolean {
+  const n = normalizeText(text);
+  return /\b(?:prontidao|esta (?:tudo )?pront[oa] para (?:os )?pedidos|tudo pronto para (?:os )?pedidos|pode (?:fazer|receber) pedidos|checklist (?:dos )?pedidos)\b/.test(n);
+}
+
 /** Mensagens que o chat do administrador deve mandar direto ao servidor (sem abrir editor ou comando curto do site). */
 export function isProjectConversationMessage(text: string): boolean {
-  return Boolean(parseProjectCommand(text)) || isChangeConfirm(text) || isChangeCancel(text);
+  return Boolean(parseProjectCommand(text)) || isChangeConfirm(text) || isChangeCancel(text) || isReadinessCheck(text);
 }

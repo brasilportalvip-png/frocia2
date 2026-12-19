@@ -23,8 +23,9 @@ import {
   parseScheduleCommand,
 } from '../../shared/externalAuditIntent.js';
 import { formatAuditStarted, formatChangeStarted } from './externalAuditMessages.js';
-import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, parseProjectCommand, type ProjectRef } from '../../shared/projectIntent.js';
+import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, isReadinessCheck, parseProjectCommand, type ProjectRef } from '../../shared/projectIntent.js';
 import { formatLiveCheck, liveSiteCheck, ProjectRegistry } from './projectRegistry.js';
+import { hasWriteCredentialConfigured } from './githubPullRequest.js';
 
 /**
  * A auditoria de projetos externos acontece na conversa (somente administrador):
@@ -174,8 +175,28 @@ export async function projectConversationReply(service: ExternalAuditService, pa
   const cancel = isChangeCancel(prompt);
   const live = isLiveCheckRequest(prompt);
   const change = isChangeRequest(prompt);
-  if (!command && !confirm && !cancel && !live && !change) return null;
+  const readiness = isReadinessCheck(prompt);
+  if (!command && !confirm && !cancel && !live && !change && !readiness) return null;
   const registry = new ProjectRegistry(service.deps.db, service.now);
+
+  if (readiness) {
+    // Sem IA: só confere se o Froc IA consegue abrir PR em cada projeto e se o site responde.
+    const projects = await registry.list(params.uid);
+    const lines: string[] = [];
+    for (const p of projects) {
+      const repo = p.repo && p.owner ? await writeAccess(service, p.owner, p.repo) : null;
+      const site = p.siteUrl ? await siteResponds(p.siteUrl, fetcher) : null;
+      const status = repo?.ok === true && site !== false ? '✅' : repo?.ok === false ? '❌' : '⚠️';
+      const repoText = !p.repo ? 'sem repositório cadastrado (só conferência do site)'
+        : repo?.ok === true ? 'pode receber pedidos (Froc IA tem permissão de abrir PR)'
+          : repo?.ok === false ? `**sem permissão de abrir PR**: ${repo.reason}` : `repositório cadastrado; ${repo?.reason}`;
+      lines.push(`- ${status} **${p.name}** — ${repoText}${p.siteUrl ? ` · site ${site ? 'no ar' : 'NÃO respondeu'}` : ''}`);
+    }
+    const blocked = lines.filter(l => l.startsWith('- ❌')).length;
+    return `🔎 **Prontidão para pedidos (não gasta crédito de IA):**\n${lines.join('\n')}\n\n` +
+      (blocked ? `Corrija os ❌ antes de pedir nesses projetos: sem a permissão, o executor faria o trabalho e não conseguiria abrir o PR.` : 'Tudo pronto: os projetos com ✅ podem receber pedidos.') +
+      '\n\n"meus projetos", "confira o site do X" e este teste não usam a IA. Só a auditoria e o pedido (depois do "pode começar") usam.';
+  }
 
   if (command?.action === 'list') {
     const projects = await registry.list(params.uid);
@@ -220,6 +241,9 @@ export async function projectConversationReply(service: ExternalAuditService, pa
   }
   if (change && project) {
     if (!project.repo || !project.owner) return `Para mexer no **${project.name}** preciso do repositório no GitHub. Me mande: **"projeto ${project.name}: repo https://github.com/dono/repo"** e depois repita o pedido.`;
+    // Antes de gastar crédito: confere se o Froc IA consegue abrir o PR nesse repositório.
+    const access = await writeAccess(service, project.owner, project.repo);
+    if (access.ok === false) return `⛔ **Ainda não posso fazer pedidos em ${project.name}** (\`${project.owner}/${project.repo}\`): ${access.reason}\n\nNão comecei nada e nenhum crédito foi gasto. Depois de liberar, repita o pedido.`;
     const instruction = changeInstruction(prompt);
     await registry.savePending(params.uid, params.conversationId, project, instruction);
     return [
@@ -232,6 +256,34 @@ export async function projectConversationReply(service: ExternalAuditService, pa
     ].join('\n');
   }
   return null;
+}
+
+/** O Froc IA consegue abrir PR neste repositório? (GitHub App ou token com escrita) */
+/** Quem decide se este servidor tem credencial do GitHub (trocado nos testes). */
+export let writeCredentialConfigured: () => boolean = () => hasWriteCredentialConfigured();
+export function setWriteCredentialConfigured(fn: () => boolean) { writeCredentialConfigured = fn; }
+
+/**
+ * ok: true = pode abrir PR; false = a credencial existe mas não alcança o repositório (bloqueia antes de gastar);
+ * null = este servidor não tem credencial própria (o executor do GitHub Actions usa a dele): não bloqueia.
+ */
+async function writeAccess(service: ExternalAuditService, owner: string, repo: string): Promise<{ ok: boolean | null; reason: string }> {
+  try {
+    await service.deps.writeApi(owner, repo);
+    return { ok: true, reason: '' };
+  } catch (error) {
+    if (!writeCredentialConfigured()) return { ok: null, reason: 'não consigo conferir daqui (a credencial do GitHub fica no executor); ele confere ao abrir o PR' };
+    return { ok: false, reason: error instanceof Error ? error.message.slice(0, 300) : 'sem acesso de escrita' };
+  }
+}
+
+async function siteResponds(url: string, fetcher: typeof fetch): Promise<boolean> {
+  try {
+    const response = await fetcher(`${url.replace(/\/+$/, '')}/`, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(10_000) });
+    return response.status < 400;
+  } catch {
+    return false;
+  }
 }
 
 /** Andamento real de uma auditoria que ainda não terminou. */
