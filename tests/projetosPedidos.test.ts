@@ -22,6 +22,11 @@ import type { GithubApi } from '../server/externalAudit/githubPullRequest.js';
 import { deepThinkingConfig } from '../worker/external-audit-agent.mjs';
 import { strongestProModel } from '../worker/engineering-model-session.mjs';
 import { runEngineerAgent } from '../worker/external-audit.mjs';
+import { hasChangeSignal, hasProblemSignal, isAffirmative, isNegative, lexiconSize, wantsStartNow } from '../shared/frocLexicon.js';
+import { fuzzyProjectMention, parseBrainDecision, setProjectBrain, type BrainDecision } from '../server/externalAudit/projectBrain.js';
+
+// Testes nunca chamam a IA de verdade (mesmo com GEMINI_API_KEY no .env): cada teste do cérebro troca por uma resposta fixa.
+setProjectBrain(async () => null);
 
 // ---------------------------------------------------------------- banco em memória (mesma forma do Firestore Admin)
 function memoryDb() {
@@ -155,20 +160,21 @@ describe('Projetos do dono: pela conversa', () => {
   it('"meus projetos" mostra os projetos conhecidos; dá para completar o repositório', async () => {
     const { service, rows } = makeService();
     const list = await ask(service, 'meus projetos');
-    expect(list).toMatch(/Seus projetos \(10\)/);
+    expect(list).toMatch(/Seus projetos \(12\)/);
     expect(list).toMatch(/Froc Rota Turismo\*\* — `brasilportalvip-png\/Froc-Rota-Turismo`/);
-    expect(list).toMatch(/Froc X\*\* — sem repositório cadastrado/);
+    expect(list).toMatch(/Oráculos TS\*\* — sem repositório cadastrado/);
+    expect(list).toMatch(/Musa Privé\*\* — `brasilportalvip-png\/MUSA-PRIVE`/);
     expect(await ask(service, 'projeto Froc X: repo https://github.com/brasilportalvip-png/froc-x-uber')).toMatch(/Projeto Froc X salvo:\*\* repositório `brasilportalvip-png\/froc-x-uber`, site https:\/\/froc-x-uber\.vercel\.app/);
-    expect([...rows.get('owner_projects')!.values()].filter(p => p.uid === 'admin1')).toHaveLength(10);
+    expect([...rows.get('owner_projects')!.values()].filter(p => p.uid === 'admin1')).toHaveLength(12);
     expect(await ask(service, 'remova o projeto Froc X')).toMatch(/Tirei o projeto \*\*Froc X\*\*/);
-    expect(await ask(service, 'meus projetos')).toMatch(/Seus projetos \(9\)/);
+    expect(await ask(service, 'meus projetos')).toMatch(/Seus projetos \(11\)/);
   });
 
   it('pedido específico: pergunta antes, só começa com "pode começar" e vai para a fila com o pedido', async () => {
     const { service, rows, dispatches } = makeService();
     const reply = await ask(service, 'No Froc Rota, adicione a wemobi (Awin 41828) como parceira de ônibus');
     expect(reply).toMatch(/^\*\*Froc Rota Turismo:\*\* \n> No Froc Rota, adicione a wemobi/);
-    expect(reply).toMatch(/Leva de 20 a 90 minutos\. Responda \*\*"pode começar"\*\*/);
+    expect(reply).toMatch(/Eu aviso aqui o Pull Request assim que ele abrir\. Responda \*\*"pode começar"\*\*/);
     expect(rows.get('external_audits')?.size || 0).toBe(0);
     expect(dispatches()).toBe(0);
     const started = await ask(service, 'pode começar');
@@ -191,7 +197,7 @@ describe('Projetos do dono: pela conversa', () => {
     advance(31 * 60_000);
     expect(await ask(service, 'pode começar')).toBeNull();
     expect(rows.get('external_audits')?.size || 0).toBe(0);
-    expect(await ask(service, 'no Froc X, mude a cor do botão de chamar corrida para verde')).toMatch(/preciso do repositório no GitHub/);
+    expect(await ask(service, 'no Exu Responde, mude a cor do botão de consulta para verde')).toMatch(/preciso do repositório no GitHub/);
   });
 
   it('sem permissão de abrir PR no repositório: avisa antes e não gasta crédito', async () => {
@@ -223,7 +229,8 @@ describe('Projetos do dono: pela conversa', () => {
     expect(reply).toMatch(/Prontidão para pedidos \(não gasta crédito de IA\)/);
     expect(reply).toMatch(/✅ \*\*Froc Rota Turismo\*\* — pode receber pedidos/);
     expect(reply).toMatch(/❌ \*\*Portal Vip Brasil\*\* — \*\*sem permissão de abrir PR\*\*/);
-    expect(reply).toMatch(/Froc X\*\* — sem repositório cadastrado.*site NÃO respondeu/);
+    expect(reply).toMatch(/Froc X\*\* — pode receber pedidos.*site NÃO respondeu/);
+    expect(reply).toMatch(/Oráculos TS\*\* — sem repositório cadastrado/);
     expect(reply).toMatch(/Corrija os ❌/);
   });
 
@@ -594,7 +601,7 @@ describe('Pedido simples de texto: rápido, sem IA, e só 2 mensagens na convers
   it('confirmação curta, e "pode começar" responde numa linha', async () => {
     const { service } = makeService();
     const reply = await ask(service, pedido);
-    expect(reply).toBe('**Froc Rota Turismo:** trocar **"Prefere ir de ônibus?"** por **"Prefere viajar de ônibus?"**\n\nLeva poucos minutos. Responda **"pode começar"** (ou **"cancela o pedido"**).');
+    expect(reply).toBe('**Froc Rota Turismo:** trocar **"Prefere ir de ônibus?"** por **"Prefere viajar de ônibus?"**\n\nLeva poucos minutos. Responda **"pode começar"** (ou "sim", "pode", "manda") — ou **"cancela o pedido"**.');
     expect(await ask(service, 'pode começar')).toBe('⏳ Fazendo em **Froc Rota Turismo**. Te aviso aqui quando o Pull Request estiver pronto para o Merge.');
   });
 
@@ -690,5 +697,159 @@ describe('Pedido simples de texto: rápido, sem IA, e só 2 mensagens na convers
   it('CI falhou: avisa para não dar Merge', () => {
     expect(formatChangeReady({ label: 'x', prNumber: 5, prUrl: 'u', changedFiles: ['a'], ci: { failed: ['build'], timedOut: false, hasCi: true, previewUrl: null } }))
       .toMatch(/CI falhou\*\* \(build\)\. \*\*Não dê Merge\.\*\*/);
+  });
+});
+
+// ---------------------------------------------------------------- 21/12/2026: o dono pede do jeito dele
+describe('Cérebro do Froc IA: entende qualquer jeito de pedir', () => {
+  const projects: ProjectRef[] = DEFAULT_PROJECTS.map(p => ({ ...p, id: p.name }));
+  const noBrain = async () => null;
+
+  it('dicionário grande: verbos conjugados, erros de digitação, gírias e só a descrição do problema', () => {
+    expect(lexiconSize()).toBeGreaterThan(2500);
+    for (const t of ['dá um jeito no login do Musa', 'concerta o cadastro do Musa', 'arruma pra mim a página de planos do Froc Rota', 'resolve aí o erro do Cigano',
+      'corrije o botão do Froc X', 'quero que o botão de whatsapp fique verde no Froc Rota', 'tira esse erro do Froc IA', 'faz funcionar o pagamento do Froc Rota'])
+      expect(hasChangeSignal(t) || hasProblemSignal(t)).toBe(true);
+    for (const t of ['o pagamento do Froc Rota não funciona', 'tá dando erro fatal no Froc IA', 'tela branca no Musa Privé', 'o login do Musa não entra'])
+      expect(hasProblemSignal(t)).toBe(true);
+    for (const t of ['oi tudo bem', 'me fala sobre o tempo hoje', 'escreva um poema sobre o mar']) expect(hasChangeSignal(t) || hasProblemSignal(t)).toBe(false);
+  });
+
+  it('pedido em qualquer posição da frase, sem verbo, ou só o problema', () => {
+    expect(isChangeRequest('o login do Musa Privé, conserta aí')).toBe(true);
+    expect(isChangeRequest('o pagamento do Froc Rota não funciona')).toBe(true);
+    expect(isChangeRequest('tá dando erro fatal no Froc IA')).toBe(true);
+    expect(isChangeRequest('por que o login do Musa não funciona?')).toBe(true); // pergunta com problema = consertar
+    expect(changeInstruction('o pagamento do Froc Rota não funciona')).toMatch(/^Corrigir este problema relatado pelo dono/);
+    expect(changeInstruction('conserta o login do Musa')).toBe('conserta o login do Musa');
+  });
+
+  it('qualquer "sim" e qualquer "não" (com pedido esperando); pergunta não é sim', () => {
+    for (const t of ['sim', 'pode', 'pode sim', 'vai', 'manda', 'bora', 'ok', 'beleza', 'faz', 'isso mesmo', 'pode ir', '👍', 'sim pode fazer', 'manda ver']) expect(isAffirmative(t)).toBe(true);
+    for (const t of ['não', 'nao', 'cancela', 'esquece', 'deixa pra lá', 'para tudo', '❌']) expect(isNegative(t)).toBe(true);
+    expect(isAffirmative('pode me explicar o que vai fazer?')).toBe(false);
+    expect(isNegative('não esquece de testar o login')).toBe(false);
+    expect(wantsStartNow('conserta o login do Musa, faz agora sem perguntar')).toBe(true);
+    expect(wantsStartNow('conserta o login do Musa')).toBe(false);
+  });
+
+  it('projeto citado de um jeito aproximado ("musa", "cigano", "sobrenatural")', () => {
+    expect(fuzzyProjectMention('o login das musas não entra', projects)).toBeNull();
+    expect(fuzzyProjectMention('o cadastro da musa não salva', projects)?.name).toBe('Musa Privé');
+    expect(fuzzyProjectMention('o oráculo do cigano parou', projects)?.name).toBe('Cigano');
+  });
+
+  it('conversa: descreve o problema → mostra o pedido; "pode" começa; "sim" também', async () => {
+    setProjectBrain(noBrain);
+    const { service, rows, dispatches } = makeService();
+    const reply = await ask(service, 'o login do Musa Privé não funciona, a pessoa confirma o e-mail e não consegue entrar');
+    expect(reply).toMatch(/^\*\*Musa Privé:\*\* \n> Corrigir este problema relatado pelo dono/);
+    expect(reply).toMatch(/Responda \*\*"pode começar"\*\* \(ou "sim", "pode", "manda"\)/);
+    expect(reply).not.toMatch(/20 a 90/);
+    expect(await ask(service, 'pode')).toMatch(/Fazendo em \*\*Musa Privé\*\*/);
+    expect(dispatches()).toBe(1);
+    const [doc] = [...rows.get('external_audits')!.values()];
+    expect(doc.source).toMatchObject({ owner: 'brasilportalvip-png', repo: 'MUSA-PRIVE' });
+    // outro pedido, confirmado com "sim"
+    await ask(service, 'no Froc Rota, deixa o botão do WhatsApp verde');
+    expect(await ask(service, 'sim')).toMatch(/Fazendo em \*\*Froc Rota Turismo\*\*/);
+  });
+
+  it('"faz agora", "sem perguntar": começa direto, sem esperar o sim', async () => {
+    setProjectBrain(noBrain);
+    const { service, dispatches } = makeService();
+    expect(await ask(service, 'conserta o pagamento do Froc Rota agora mesmo, sem perguntar')).toMatch(/Fazendo em \*\*Froc Rota Turismo\*\*/);
+    expect(dispatches()).toBe(1);
+  });
+
+  it('"não"/"esquece" cancela o pedido esperando', async () => {
+    setProjectBrain(noBrain);
+    const { service, rows } = makeService();
+    await ask(service, 'no Froc Rota, deixa o botão do WhatsApp verde');
+    expect(await ask(service, 'esquece')).toMatch(/Cancelei o pedido/);
+    expect(rows.get('external_audits')?.size || 0).toBe(0);
+  });
+
+  it('frase que o dicionário não pega: o cérebro (Gemini) entende, escolhe o projeto da lista e escreve o pedido', async () => {
+    const seen: string[] = [];
+    setProjectBrain(async ({ prompt }): Promise<BrainDecision> => {
+      seen.push(prompt);
+      return { intent: 'change', project: 'Musa Privé', instruction: 'Corrigir o layout da vitrine no celular: os cartões estão saindo da tela', startNow: false };
+    });
+    const { service } = makeService();
+    const reply = await ask(service, 'aquele site das musas tá esquisito no celular, vê isso pra mim');
+    expect(seen).toHaveLength(1);
+    expect(reply).toMatch(/^\*\*Musa Privé:\*\* \n> Corrigir o layout da vitrine no celular/);
+    expect(reply).toMatch(/palavras do dono: "aquele site das musas/);
+    setProjectBrain(noBrain);
+  });
+
+  it('cérebro: acrescentar ao pedido esperando ("e também…"), confirmar com outras palavras, e conversa comum não vira pedido', async () => {
+    const { service, rows } = makeService();
+    setProjectBrain(noBrain);
+    await ask(service, 'no Froc Rota, deixa o botão do WhatsApp verde');
+    setProjectBrain(async () => ({ intent: 'amend', project: 'Froc Rota Turismo', instruction: 'Deixar o botão do WhatsApp verde e aumentar o tamanho dele', startNow: false }));
+    expect(await ask(service, 'e aproveita e aumenta ele um pouco também')).toMatch(/Deixar o botão do WhatsApp verde e aumentar/);
+    setProjectBrain(async () => ({ intent: 'confirm', project: 'Froc Rota Turismo', instruction: '', startNow: false }));
+    expect(await ask(service, 'tá ótimo assim, segue com isso')).toMatch(/Fazendo em \*\*Froc Rota Turismo\*\*/);
+    const [doc] = [...rows.get('external_audits')!.values()];
+    expect(doc.change.instruction).toMatch(/aumentar o tamanho/);
+    setProjectBrain(async () => ({ intent: 'none', project: null, instruction: '', startNow: false }));
+    expect(await ask(service, 'o Froc Rota é um site de turismo, né?')).toBeNull();
+    setProjectBrain(noBrain);
+  });
+
+  it('cérebro sem projeto certo: pergunta em qual projeto (nunca inventa)', async () => {
+    setProjectBrain(async () => ({ intent: 'change', project: null, instruction: 'Corrigir o erro do botão de pagamento', startNow: false }));
+    const { service } = makeService();
+    expect(await ask(service, 'o botão de pagar do site tá com erro')).toMatch(/não sei em qual projeto/);
+    setProjectBrain(noBrain);
+  });
+
+  it('resposta da IA é validada: só projeto da lista, intenção conhecida, pedido com texto', () => {
+    expect(parseBrainDecision('{"intent":"change","project":"musa prive","instruction":"Corrigir o login","startNow":true}', projects))
+      .toEqual({ intent: 'change', project: 'Musa Privé', instruction: 'Corrigir o login', startNow: true });
+    expect(parseBrainDecision('{"intent":"change","project":"Projeto Inventado","instruction":"Corrigir o login","startNow":false}', projects)?.project).toBeNull();
+    expect(parseBrainDecision('{"intent":"apagar_tudo","project":"","instruction":"x","startNow":false}', projects)).toBeNull();
+    expect(parseBrainDecision('{"intent":"change","project":"Musa Privé","instruction":"","startNow":false}', projects)).toBeNull();
+    expect(parseBrainDecision('isso não é json', projects)).toBeNull();
+  });
+
+  it('o link do PR vai na hora quando o CI demora (não espera 20 minutos calado)', async () => {
+    setProjectBrain(noBrain);
+    const secret = 's'.repeat(40);
+    const sign = (raw: string) => `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+    const { service, rows } = makeService();
+    await ask(service, pedido2);
+    await ask(service, 'pode começar');
+    const [doc] = [...rows.get('external_audits')!.values()];
+    const before = [...(rows.get('messages')?.values() ?? [])].length;
+    let nonce = ''; let polls = 0;
+    const events = [{ type: 'source', sourceLabel: 'x.zip', fileCount: 3, checks: ['npm test'] }];
+    const fetcher = (async (_url: string, init: any) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (body) nonce = body.nonce;
+      const payload = body || ++polls < 2 ? { status: 'running', jobId: 'job1', nonce, auditId: doc.id, events }
+        : { status: 'completed', nonce, auditId: doc.id, events, summary: 'ok', files: [{ path: 'src/a.tsx', content: 'x' }], checksAfter: [], verified: true, report: 'r', commitMessage: 'feat' };
+      const raw = JSON.stringify(payload);
+      return new Response(raw, { status: 200, headers: { 'x-frocia-worker-signature': sign(raw) } });
+    }) as unknown as typeof fetch;
+    const runner = new ExternalAuditRunner({ service, workerUrl: 'http://w', workerToken: 't', signingSecret: secret, fetch: fetcher, sleep: async () => undefined, log: () => undefined, ciWaitMs: 10 * 60_000, earlyPrNoticeMs: 0 });
+    await runner.drain(Date.now() + 60 * 60_000);
+    const fresh = [...(rows.get('messages')?.values() ?? [])].slice(before).filter((m: any) => m.role === 'assistant').map((m: any) => m.content);
+    expect(fresh[0]).toMatch(/^🔗 \*\*PR #\d+ já está aberto:\*\* https:\/\/github\.com\//);
+    expect(fresh[fresh.length - 1]).toMatch(/Pronto: PR #\d+/);
+    expect(fresh).toHaveLength(2);
+  });
+});
+const pedido2 = 'no Froc Rota Turismo, deixa o botão do WhatsApp verde';
+
+describe('Tela do administrador: pedido num projeto conhecido vai direto ao servidor', () => {
+  it('não abre o criador de projetos nem o editor', () => {
+    expect(isAuditConversationMessage('cria uma página de contato no site do Froc Rota')).toBe(true);
+    expect(isAuditConversationMessage('o login do Musa Privé não funciona')).toBe(true);
+    expect(isAuditConversationMessage('crie um site de pizzaria')).toBe(false);
+    expect(isAuditConversationMessage('crie uma imagem do Froc Sobrenatural para o Facebook')).toBe(false);
+    expect(isAuditConversationMessage('sim')).toBe(false); // "sim" dos comandos do site continua com eles
   });
 });

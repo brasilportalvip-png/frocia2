@@ -9,22 +9,9 @@ export const OWNER_PROJECTS = 'owner_projects';
 export const PENDING_CHANGES = 'external_audit_pending_changes';
 export const PENDING_CHANGE_TTL_MS = 30 * 60_000;
 
-/**
- * Projetos conferidos em 19/12/2026 (repositório público e site no ar). Os que não têm repositório
- * público confirmado entram só com o site: o dono completa com "projeto X: repo https://github.com/...".
- */
-export const DEFAULT_PROJECTS: Array<Omit<ProjectRef, 'id'>> = [
-  { name: 'Portal Vip Brasil', aliases: ['portal vip', 'portalvip'], owner: 'brasilportalvip-png', repo: 'Portal-Vip-Brasil', siteUrl: 'https://portal-vip-brasil.vercel.app', androidPackage: null },
-  { name: 'Froc Rota Turismo', aliases: ['froc rota', 'rota turismo'], owner: 'brasilportalvip-png', repo: 'Froc-Rota-Turismo', siteUrl: 'https://froc-rota-turismo.vercel.app', androidPackage: null },
-  { name: 'Froc Sobrenatural', aliases: ['froc sobrenatural caca fantasma', 'caca fantasma', 'sobrenatural'], owner: 'brasilportalvip-png', repo: 'Froc-Sobrenatural-Ca-a-Fantasma', siteUrl: 'https://froc-sobrenatural-ca-a-fantasma.vercel.app', androidPackage: 'com.froc.sobrenatural' },
-  { name: 'Froc IA Marketing Engine', aliases: ['froc ia marketing', 'marketing engine', 'froc.ia marketing'], owner: 'brasilportalvip-png', repo: 'Froc.-IA-Marketing-Engine', siteUrl: 'https://froc-ia-marketing-engine.vercel.app', androidPackage: null },
-  { name: 'Froc IA', aliases: ['frocia2', 'froc.ia', 'este site', 'o proprio froc ia'], owner: 'brasilportalvip-png', repo: 'frocia2', siteUrl: 'https://frocia2.vercel.app', androidPackage: null },
-  { name: 'Froc X', aliases: ['froc x uber', 'frocx'], owner: null, repo: null, siteUrl: 'https://froc-x-uber.vercel.app', androidPackage: null },
-  { name: 'Manual Católico', aliases: ['manual catolico', 'irmao teofilo'], owner: null, repo: null, siteUrl: 'https://manual-cat-lico.vercel.app', androidPackage: null },
-  { name: 'Oráculos TS', aliases: ['oraculos ts', 'oraculos'], owner: null, repo: null, siteUrl: 'https://oraculos-ts.vercel.app', androidPackage: null },
-  { name: 'Exu Responde', aliases: ['exu responde'], owner: null, repo: null, siteUrl: 'https://exu-responde.vercel.app', androidPackage: null },
-  { name: 'Maria Padilha', aliases: ['maria padilha rainha das 7 encruzilhadas', 'maria padilha'], owner: null, repo: null, siteUrl: 'https://maria-padilha-rainha-das-7-encruzil.vercel.app', androidPackage: null },
-];
+// Lista dos projetos conhecidos: fica em shared/projectIntent.ts (a tela também usa para reconhecer o projeto).
+export { DEFAULT_PROJECTS } from '../../shared/projectIntent.js';
+import { DEFAULT_PROJECTS } from '../../shared/projectIntent.js';
 
 export const projectSlug = (name: string) => normalizeText(name).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'projeto';
 const docId = (uid: string, slug: string) => `${uid.replace(/[^A-Za-z0-9_-]/g, '_')}__${slug}`;
@@ -36,12 +23,19 @@ export class ProjectRegistry {
   async list(uid: string): Promise<ProjectRef[]> {
     const snap = await this.db.collection(OWNER_PROJECTS).where('uid', '==', uid).limit(200).get();
     let docs = snap.docs.map(d => d.data());
-    if (!docs.length) {
-      for (const p of DEFAULT_PROJECTS) {
-        const id = projectSlug(p.name);
+    // Projetos conhecidos que ainda não estão na lista entram sozinhos (os que o dono tirou não voltam:
+    // ficam com active=false). Os que já estão e não tinham repositório ganham o repositório conhecido.
+    for (const p of DEFAULT_PROJECTS) {
+      const id = projectSlug(p.name);
+      const existing = docs.find(d => d.id === id);
+      if (!existing) {
         const doc = { ...p, id, uid, active: true, createdAt: this.now(), updatedAt: this.now() };
         await this.db.collection(OWNER_PROJECTS).doc(docId(uid, id)).set(doc);
         docs.push(doc);
+      } else if (!existing.repo && p.repo && p.owner) {
+        await this.db.collection(OWNER_PROJECTS).doc(docId(uid, id)).set({ owner: p.owner, repo: p.repo, updatedAt: this.now() }, { merge: true });
+        existing.owner = p.owner;
+        existing.repo = p.repo;
       }
     }
     return docs.filter(d => d.active !== false).map(d => ({
@@ -87,6 +81,15 @@ export class ProjectRegistry {
     if (!snap.exists) return null;
     const data = snap.data();
     await ref.delete();
+    if (data.uid !== uid || this.now() - Number(data.createdAt || 0) > PENDING_CHANGE_TTL_MS || !data.owner || !data.repo) return null;
+    return { projectName: data.projectName, owner: data.owner, repo: data.repo, instruction: data.instruction };
+  }
+
+  /** Pedido esperando confirmação, sem tirar da fila (para o cérebro saber do que o dono está falando). */
+  async peekPending(uid: string, conversationId: string): Promise<{ projectName: string; owner: string; repo: string; instruction: string } | null> {
+    const snap = await this.pendingRef(uid, conversationId).get();
+    if (!snap.exists) return null;
+    const data = snap.data();
     if (data.uid !== uid || this.now() - Number(data.createdAt || 0) > PENDING_CHANGE_TTL_MS || !data.owner || !data.repo) return null;
     return { projectName: data.projectName, owner: data.owner, repo: data.repo, instruction: data.instruction };
   }

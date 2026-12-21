@@ -15,12 +15,33 @@ export interface ProjectRef {
   androidPackage: string | null;
 }
 
+import { hasChangeSignal, hasProblemSignal, isAffirmative, isNegative, wantsStartNow } from './frocLexicon.js';
+
 export const normalizeText = (value: string) =>
   String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9.]+/g, ' ').replace(/\s+/g, ' ').trim();
 
 const GITHUB_REPO = /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?=[\s/?#,;)]|$)/i;
 const SITE_URL = /https:\/\/(?!(?:www\.)?github\.com)[A-Za-z0-9.-]+\.[a-z]{2,}(?:\/[^\s,;)]*)?/i;
 const ANDROID_PACKAGE = /\b([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){2,})\b/;
+
+/**
+ * Projetos conferidos em 19/12/2026 (repositório público e site no ar). Os que não têm repositório
+ * público confirmado entram só com o site: o dono completa com "projeto X: repo https://github.com/...".
+ */
+export const DEFAULT_PROJECTS: Array<Omit<ProjectRef, 'id'>> = [
+  { name: 'Portal Vip Brasil', aliases: ['portal vip', 'portalvip'], owner: 'brasilportalvip-png', repo: 'Portal-Vip-Brasil', siteUrl: 'https://portal-vip-brasil.vercel.app', androidPackage: null },
+  { name: 'Froc Rota Turismo', aliases: ['froc rota', 'rota turismo'], owner: 'brasilportalvip-png', repo: 'Froc-Rota-Turismo', siteUrl: 'https://froc-rota-turismo.vercel.app', androidPackage: null },
+  { name: 'Froc Sobrenatural', aliases: ['froc sobrenatural caca fantasma', 'caca fantasma', 'sobrenatural'], owner: 'brasilportalvip-png', repo: 'Froc-Sobrenatural-Ca-a-Fantasma', siteUrl: 'https://froc-sobrenatural-ca-a-fantasma.vercel.app', androidPackage: 'com.froc.sobrenatural' },
+  { name: 'Froc IA Marketing Engine', aliases: ['froc ia marketing', 'marketing engine', 'froc.ia marketing'], owner: 'brasilportalvip-png', repo: 'Froc.-IA-Marketing-Engine', siteUrl: 'https://froc-ia-marketing-engine.vercel.app', androidPackage: null },
+  { name: 'Froc IA', aliases: ['frocia2', 'froc.ia', 'este site', 'o proprio froc ia'], owner: 'brasilportalvip-png', repo: 'frocia2', siteUrl: 'https://frocia2.vercel.app', androidPackage: null },
+  { name: 'Froc X', aliases: ['froc x uber', 'frocx'], owner: 'brasilportalvip-png', repo: 'froc-x-uber', siteUrl: 'https://froc-x-uber.vercel.app', androidPackage: null },
+  { name: 'Manual Católico', aliases: ['manual catolico', 'irmao teofilo'], owner: 'brasilportalvip-png', repo: 'Manual-Cat-lico', siteUrl: 'https://manual-cat-lico.vercel.app', androidPackage: null },
+  { name: 'Musa Privé', aliases: ['musa prive', 'musa', 'musaprive'], owner: 'brasilportalvip-png', repo: 'MUSA-PRIVE', siteUrl: 'https://www.musaprive.net', androidPackage: null },
+  { name: 'Cigano', aliases: ['oraculo cigano', 'cigano ia', 'o cigano'], owner: 'brasilportalvip-png', repo: 'Cigano', siteUrl: null, androidPackage: null },
+  { name: 'Oráculos TS', aliases: ['oraculos ts', 'oraculos'], owner: null, repo: null, siteUrl: 'https://oraculos-ts.vercel.app', androidPackage: null },
+  { name: 'Exu Responde', aliases: ['exu responde'], owner: null, repo: null, siteUrl: 'https://exu-responde.vercel.app', androidPackage: null },
+  { name: 'Maria Padilha', aliases: ['maria padilha rainha das 7 encruzilhadas', 'maria padilha'], owner: 'brasilportalvip-png', repo: 'Maria-Padilha-Rainha-das-7-Encruzilhadas', siteUrl: 'https://maria-padilha-rainha-das-7-encruzil.vercel.app', androidPackage: null },
+];
 
 // ---------------------------------------------------------------- lista e cadastro
 export type ProjectCommand =
@@ -82,28 +103,46 @@ const CODE = /\b(?:pagina|paginas|tela|telas|botao|botoes|api|codigo|campo|campo
 const AUDIT_ONLY = /\b(?:auditoria completa|faca uma auditoria|audite|auditar|varredura)\b/;
 const QUESTION = /^(?:como|qual|quais|por que|porque|o que|quando|onde|sera que|e possivel|da pra|posso|voce consegue|vc consegue|consegue)\b/;
 
-/** Pedido de mudança num projeto (o texto vira a instrução). Auditoria completa e pergunta não contam. */
+/**
+ * Pedido de mudança num projeto (o texto vira a instrução), em qualquer jeito de falar:
+ * verbo em qualquer lugar da frase ("no Musa, dá um jeito no login", "o login do Musa, conserta aí"),
+ * ou só a descrição do problema ("o pagamento do Froc Rota não funciona", "erro fatal no Froc IA").
+ * Auditoria completa, pergunta sem problema e pedido de conteúdo de marketing não contam.
+ * O que este dicionário não pegar, o cérebro (Gemini) entende no servidor.
+ */
 export function isChangeRequest(text: string): boolean {
   const raw = String(text || '').trim();
   const n = normalizeText(raw.replace(/https?:\/\/\S+/g, ' '));
-  if (!raw || n.split(' ').length < 5 || raw.length > 3000) return false;
-  if (AUDIT_ONLY.test(n) || (QUESTION.test(n) && /\?\s*$/.test(raw))) return false;
+  if (!raw || n.split(' ').length < 3 || raw.length > 3000) return false;
+  if (AUDIT_ONLY.test(n)) return false;
+  const problem = hasProblemSignal(raw);
+  if (QUESTION.test(n) && /\?\s*$/.test(raw) && !problem) return false;
   // Pedido de conteúdo ("crie um post sobre o Froc Rota para o Instagram") é para o chat de marketing, não mudança no código.
-  if (CONTENT.test(n) && !CODE.test(n)) return false;
-  // Começa com verbo de mudança ("adicione…") ou diz o projeto antes ("no Froc Rota, adicione…").
-  return CHANGE_VERB.test(n) || /^(?:no|na|em|pro|para o|para a)\s+.{2,60}?[,:]\s*\S/.test(raw.toLowerCase()) && CHANGE_VERB.test(normalizeText(raw.split(/[,:]/).slice(1).join(' ')));
+  if (CONTENT.test(n) && !CODE.test(n) && !problem) return false;
+  return CHANGE_VERB.test(n) || hasChangeSignal(raw) || problem;
 }
 
 /** Texto do pedido limpo para o executor (sem o "por favor" e sem espaços sobrando). */
 export function changeInstruction(text: string): string {
-  return String(text || '').replace(/\s+/g, ' ').trim().replace(/^(?:por favor|pfv)[,\s]+/i, '').slice(0, 2000);
+  const clean = String(text || '').replace(/\s+/g, ' ').trim().replace(/^(?:por favor|pfv)[,\s]+/i, '');
+  // Só a descrição do problema, sem dizer o que fazer: o pedido é consertar.
+  const onlyProblem = hasProblemSignal(clean) && !hasChangeSignal(clean) && !CHANGE_VERB.test(normalizeText(clean));
+  return (onlyProblem ? `Corrigir este problema relatado pelo dono (achar a causa e consertar de verdade): ${clean}` : clean).slice(0, 2000);
 }
 
 const CONFIRM = /^(?:sim[, ]+)?(?:pode comecar|pode come[cç]ar|comece|comeca|come[cç]a|pode mandar|manda bala|confirmo o pedido|pedido confirmado|pode fazer o pedido|faz o pedido)[.!\s]*$/;
 const CANCEL = /^(?:cancel[ae] o pedido|esquece o pedido|esqueca o pedido|nao faca o pedido|desist[oa] do pedido|cancela|cancelar o pedido)[.!\s]*$/;
 
+/** "pode começar" e afins (estrito: usado também na tela para não roubar o "sim" de outras confirmações). */
 export function isChangeConfirm(text: string): boolean { return CONFIRM.test(normalizeText(text)); }
 export function isChangeCancel(text: string): boolean { return CANCEL.test(normalizeText(text)); }
+
+/** No servidor, com um pedido esperando: qualquer "sim" ("pode", "vai", "manda", "bora", "ok", 👍) começa. */
+export function isChangeConfirmLoose(text: string): boolean { return isChangeConfirm(text) || isAffirmative(text); }
+/** No servidor, com um pedido esperando: qualquer "não" ("para", "esquece", "deixa pra lá", ❌) cancela. */
+export function isChangeCancelLoose(text: string): boolean { return isChangeCancel(text) || isNegative(text); }
+/** "faz agora", "sem perguntar", "urgente": começa sem pedir confirmação. */
+export function isStartNow(text: string): boolean { return wantsStartNow(text); }
 
 // ---------------------------------------------------------------- conferir o site no ar
 const LIVE_CHECK = /\b(?:confir\w*|verifiqu\w*|verificar|chequ\w*|checar|olh[ae]|olhar|vej[ae]|ver|test[ae]|testar|analis\w*)\b.{0,40}\b(?:site|no ar|publicado|pagina|paginas)\b/;
@@ -122,7 +161,17 @@ export function isReadinessCheck(text: string): boolean {
 
 /** Mensagens que o chat do administrador deve mandar direto ao servidor (sem abrir editor ou comando curto do site). */
 export function isProjectConversationMessage(text: string): boolean {
-  return Boolean(parseProjectCommand(text)) || isChangeConfirm(text) || isChangeCancel(text) || isReadinessCheck(text);
+  return Boolean(parseProjectCommand(text)) || isChangeConfirm(text) || isChangeCancel(text) || isReadinessCheck(text) || isKnownProjectChange(text);
+}
+
+const KNOWN: ProjectRef[] = DEFAULT_PROJECTS.map((p) => ({ ...p, id: p.name }));
+
+/**
+ * Pedido de mudança/conserto num projeto conhecido ("cria uma página de contato no site do Froc Rota",
+ * "o login do Musa não funciona"): vai direto para o servidor, sem abrir o criador de projetos nem o editor.
+ */
+export function isKnownProjectChange(text: string): boolean {
+  return isChangeRequest(text) && Boolean(findProjectMention(text, KNOWN));
 }
 
 /**

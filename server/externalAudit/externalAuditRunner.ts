@@ -25,6 +25,8 @@ export interface ExternalAuditRunnerDeps {
   pollMs?: number;
   ciPollMs?: number;
   ciWaitMs?: number;
+  /** Depois de quanto tempo esperando o CI o link do PR vai na conversa (padrão 1 minuto). */
+  earlyPrNoticeMs?: number;
   /** Baixa repositório privado com a credencial do Froc IA (o executor não tem senha). */
   downloadRepository?: (owner: string, repo: string, ref: string | null) => Promise<{ zip: Buffer; sha: string } | null>;
 }
@@ -238,6 +240,7 @@ export class ExternalAuditRunner {
     const limit = Math.min(this.service.now() + (this.deps.ciWaitMs ?? 20 * 60_000), deadline - 2 * 60_000);
     const startedAt = this.service.now();
     let last = null as Awaited<ReturnType<ExternalAuditService['pullRequestChecks']>>;
+    let announced = false;
     for (;;) {
       try { last = await this.service.pullRequestChecks(doc); }
       catch (error) { this.log({ auditId: doc.id, status: 'ci_check_failed', message: error instanceof Error ? error.message : String(error) }); }
@@ -245,6 +248,11 @@ export class ExternalAuditRunner {
       // O GitHub leva um tempo para registrar o CI: sem nada por 4 minutos, o projeto não tem CI.
       const settled = last && ((!nothingYet && last.done) || (nothingYet && this.service.now() - startedAt >= 4 * 60_000) || last.failed.length > 0);
       if (settled || this.service.now() >= limit) break;
+      // Pedido do dono: se o CI ainda demora, o link do PR vai na hora (o dono não fica esperando sem notícia).
+      if (custom && !announced && doc.pr?.url && this.service.now() - startedAt >= (this.deps.earlyPrNoticeMs ?? 60_000)) {
+        announced = true;
+        await this.say(doc, `🔗 **PR #${doc.pr.number ?? ''} já está aberto:** ${doc.pr.url}\nOs testes do GitHub ainda estão rodando. Assim que terminarem eu digo aqui se pode dar **Merge**.`);
+      }
       await this.sleep(this.deps.ciPollMs ?? 30_000);
     }
     if (custom) {
