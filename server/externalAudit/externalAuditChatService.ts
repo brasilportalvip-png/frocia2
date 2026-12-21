@@ -23,8 +23,13 @@ import {
   parseScheduleCommand,
 } from '../../shared/externalAuditIntent.js';
 import { formatAuditStarted, formatChangeStarted } from './externalAuditMessages.js';
-import { changeInstruction, findProjectMention, isChangeCancel, isChangeConfirm, isChangeRequest, isLiveCheckRequest, isReadinessCheck, parseProjectCommand, type ProjectRef, parseTextSwap } from '../../shared/projectIntent.js';
-import { formatLiveCheck, liveSiteCheck, ProjectRegistry } from './projectRegistry.js';
+import { changeInstruction, findProjectMention, normalizeText, isChangeCancel, isChangeCancelLoose, isChangeConfirm, isChangeConfirmLoose, isChangeRequest, isLiveCheckRequest, isReadinessCheck, isStartNow, parseProjectCommand, type ProjectRef, parseTextSwap } from '../../shared/projectIntent.js';
+import { fuzzyProjectMention, projectBrain, worthAskingBrain, type BrainDecision } from './projectBrain.js';
+import { hasChangeSignal, hasProblemSignal } from '../../shared/frocLexicon.js';
+import { DEFAULT_PROJECTS, formatLiveCheck, liveSiteCheck, ProjectRegistry } from './projectRegistry.js';
+
+/** Projetos conhecidos (sem ler o banco): para saber se a mensagem pode ser sobre um projeto. */
+const KNOWN_PROJECTS: ProjectRef[] = DEFAULT_PROJECTS.map(p => ({ ...p, id: p.name }));
 import { hasWriteCredentialConfigured } from './githubPullRequest.js';
 
 /**
@@ -170,40 +175,13 @@ export function setLiveCheckFetch(fetcher: typeof fetch) { fetchForLiveCheck = f
 export async function projectConversationReply(service: ExternalAuditService, params: { uid: string; tenantId: string; conversationId: string; prompt: string },
   fetcher: typeof fetch = fetchForLiveCheck): Promise<string | null> {
   const prompt = params.prompt.trim();
-  const command = parseProjectCommand(prompt);
-  const confirm = isChangeConfirm(prompt);
-  const cancel = isChangeCancel(prompt);
-  const live = isLiveCheckRequest(prompt);
-  const change = isChangeRequest(prompt);
-  const readiness = isReadinessCheck(prompt);
-  if (!command && !confirm && !cancel && !live && !change && !readiness) return null;
+  if (!prompt) return null;
   const registry = new ProjectRegistry(service.deps.db, service.now);
+  const command = parseProjectCommand(prompt);
+  const readiness = isReadinessCheck(prompt);
 
-  if (readiness) {
-    // Sem IA: só confere se o Froc IA consegue abrir PR em cada projeto e se o site responde.
-    const projects = await registry.list(params.uid);
-    const lines: string[] = [];
-    for (const p of projects) {
-      const repo = p.repo && p.owner ? await writeAccess(service, p.owner, p.repo) : null;
-      const site = p.siteUrl ? await siteResponds(p.siteUrl, fetcher) : null;
-      const status = repo?.ok === true && site !== false ? '✅' : repo?.ok === false ? '❌' : '⚠️';
-      const repoText = !p.repo ? 'sem repositório cadastrado (só conferência do site)'
-        : repo?.ok === true ? 'pode receber pedidos (Froc IA tem permissão de abrir PR)'
-          : repo?.ok === false ? `**sem permissão de abrir PR**: ${repo.reason}` : `repositório cadastrado; ${repo?.reason}`;
-      lines.push(`- ${status} **${p.name}** — ${repoText}${p.siteUrl ? ` · site ${site ? 'no ar' : 'NÃO respondeu'}` : ''}`);
-    }
-    const blocked = lines.filter(l => l.startsWith('- ❌')).length;
-    return `🔎 **Prontidão para pedidos (não gasta crédito de IA):**\n${lines.join('\n')}\n\n` +
-      (blocked ? `Corrija os ❌ antes de pedir nesses projetos: sem a permissão, o executor faria o trabalho e não conseguiria abrir o PR.` : 'Tudo pronto: os projetos com ✅ podem receber pedidos.') +
-      '\n\n"meus projetos", "confira o site do X" e este teste não usam a IA. Só a auditoria e o pedido (depois do "pode começar") usam.';
-  }
-
-  if (command?.action === 'list') {
-    const projects = await registry.list(params.uid);
-    return `📁 **Seus projetos (${projects.length}):**\n${projects.map(p => `- **${p.name}** — ${p.repo ? `\`${p.owner}/${p.repo}\`` : 'sem repositório cadastrado'}${p.siteUrl ? ` · ${p.siteUrl}` : ''}${p.androidPackage ? ` · app ${p.androidPackage}` : ''}`).join('\n')}\n\n` +
-      'Para cadastrar ou completar: **"projeto Froc X: repo https://github.com/dono/repo site https://... app com.exemplo.app"**. Para tirar: **"remova o projeto Froc X"**.\n' +
-      'Depois é só pedir pelo nome: **"no Froc Rota, adicione …"** ou **"confira o site do Froc Sobrenatural"**.';
-  }
+  if (readiness) return readinessReport(service, registry, params.uid, fetcher);
+  if (command?.action === 'list') return listReport(registry, params.uid);
   if (command?.action === 'upsert') {
     const saved = await registry.upsert(params.uid, command);
     return `📌 **Projeto ${saved.name} salvo:** ${saved.repo ? `repositório \`${saved.owner}/${saved.repo}\`` : 'sem repositório'}${saved.siteUrl ? `, site ${saved.siteUrl}` : ''}${saved.androidPackage ? `, app ${saved.androidPackage}` : ''}.`;
@@ -213,23 +191,67 @@ export async function projectConversationReply(service: ExternalAuditService, pa
     return removed ? `🗑️ Tirei o projeto **${removed.name}** da sua lista.` : `Não achei o projeto "${command.name}" na sua lista. Diga "meus projetos" para ver os nomes.`;
   }
 
-  if (cancel) {
+  // Conversa comum nem consulta o banco: só segue se a mensagem pode ser sobre os projetos.
+  const live = isLiveCheckRequest(prompt);
+  let change = isChangeRequest(prompt);
+  const shortAnswer = isChangeConfirmLoose(prompt) || isChangeCancelLoose(prompt);
+  const knownProject = findProjectMention(prompt, KNOWN_PROJECTS) || fuzzyProjectMention(prompt, KNOWN_PROJECTS);
+  // "pode ser azul em vez de verde", "e também aumenta": ajuste no pedido que está esperando.
+  const amendLike = /\b(?:em vez|ao inves|na verdade|tambem|alem disso|e mais|mas|so que|corrigindo|aproveita|aproveitando|esqueci de dizer|faltou)\b/.test(normalizeText(prompt));
+  if (!live && !change && !shortAnswer && !amendLike && !knownProject && !hasChangeSignal(prompt) && !hasProblemSignal(prompt)) return null;
+
+  // Pedido esperando o "sim": qualquer jeito de dizer sim começa; qualquer "não" cancela.
+  const pending = await registry.peekPending(params.uid, params.conversationId).catch(() => null);
+  if (pending && isChangeCancelLoose(prompt)) {
     return (await registry.dropPending(params.uid, params.conversationId)) ? '👍 Cancelei o pedido. Não mexi em nada.' : null;
   }
-  if (confirm) {
-    const pending = await registry.takePending(params.uid, params.conversationId);
-    if (!pending) return null;
-    const running = (await service.forConversation(params.uid, params.conversationId))
-      .find(a => (a.status === 'queued' || a.status === 'running') && a.source.type === 'github' && a.source.owner === pending.owner && a.source.repo === pending.repo);
-    if (running) return `Já tem um trabalho ${running.status === 'running' ? 'rodando' : 'na fila'} em **${running.label}** nesta conversa. Espere ele terminar e peça de novo, para os dois não mexerem nos mesmos arquivos.`;
-    const created = await service.create({ uid: params.uid, tenantId: params.tenantId, conversationId: params.conversationId,
-      source: { type: 'github', owner: pending.owner, repo: pending.repo, ref: null, url: `https://github.com/${pending.owner}/${pending.repo}` }, target: null,
-      change: { instruction: pending.instruction, projectName: pending.projectName } });
-    return formatChangeStarted(pending.projectName, created.label, pending.instruction, Boolean(created.dispatch?.success), created.dispatch?.message || '');
-  }
+  if (pending && isChangeConfirmLoose(prompt)) return startPending(service, registry, params);
+  // Sem pedido esperando, "pode começar" e "cancela o pedido" não são com esta parte (seguem para o andamento/chat).
+  if (!pending && (isChangeConfirm(prompt) || isChangeCancel(prompt))) return null;
 
   const projects = await registry.list(params.uid);
-  let project = findProjectMention(prompt, projects);
+  let project = findProjectMention(prompt, projects) || (change || live ? fuzzyProjectMention(prompt, projects) : null);
+  let instruction = change ? changeInstruction(prompt) : '';
+  let startNow = isStartNow(prompt);
+
+  // O dicionário não resolveu (frase diferente, projeto citado de outro jeito, "sim/não" com outras palavras):
+  // pergunta ao cérebro (Gemini), que entende qualquer jeito de falar.
+  const decided = (change && project) || (live && project && !change);
+  let decision: BrainDecision | null = null;
+  if (!decided && worthAskingBrain(prompt, projects, Boolean(pending))) {
+    decision = await projectBrain()({ prompt, projects, pending: pending ? { projectName: pending.projectName, instruction: pending.instruction } : null }).catch(() => null);
+  }
+  if (decision) {
+    const named = decision.project ? projects.find(p => p.name === decision!.project) || null : null;
+    if (decision.intent === 'none') return null;
+    if (decision.intent === 'list_projects') return listReport(registry, params.uid);
+    if (decision.intent === 'readiness') return readinessReport(service, registry, params.uid, fetcher);
+    if (decision.intent === 'cancel' && pending) {
+      return (await registry.dropPending(params.uid, params.conversationId)) ? '👍 Cancelei o pedido. Não mexi em nada.' : null;
+    }
+    if (decision.intent === 'confirm' && pending) return startPending(service, registry, params);
+    if (decision.intent === 'amend' && pending) {
+      const target = named || projects.find(p => p.name === pending.projectName) || null;
+      if (target) { project = target; change = true; instruction = decision.instruction; startNow = startNow || decision.startNow; }
+    }
+    if (decision.intent === 'live_check' && (named || project)) {
+      const target = named || project!;
+      if (!target.siteUrl) return `O projeto **${target.name}** não tem site cadastrado. Me mande: "projeto ${target.name}: site https://..."`;
+      return formatLiveCheck(target.name, await liveSiteCheck(target, fetcher));
+    }
+    if (decision.intent === 'change') {
+      change = true;
+      project = named || project;
+      instruction = decision.instruction.length >= 5
+        ? `${decision.instruction}${normalizedDiffers(decision.instruction, prompt) ? ` (palavras do dono: "${prompt.replace(/\s+/g, ' ').slice(0, 600)}")` : ''}`.slice(0, 2000)
+        : changeInstruction(prompt);
+      startNow = startNow || decision.startNow;
+      if (!project) {
+        return `Entendi o pedido, mas não sei em qual projeto: ${projects.map(p => `**${p.name}**`).join(', ')}.\nRepita dizendo o nome (ex.: "no ${projects[0]?.name || 'Froc Rota'}, ${decision.instruction.slice(0, 80)}").`;
+      }
+    }
+  }
+
   // Pedido com o link de um repositório que ainda não está na lista: vale só para este pedido.
   if (!project && change) {
     const repo = parseGithubRepoUrl(githubUrlsIn(prompt)[0]);
@@ -244,17 +266,62 @@ export async function projectConversationReply(service: ExternalAuditService, pa
     // Antes de gastar crédito: confere se o Froc IA consegue abrir o PR nesse repositório.
     const access = await writeAccess(service, project.owner, project.repo);
     if (access.ok === false) return `⛔ **Ainda não posso fazer pedidos em ${project.name}** (\`${project.owner}/${project.repo}\`): ${access.reason}\n\nNão comecei nada e nenhum crédito foi gasto. Depois de liberar, repita o pedido.`;
-    const instruction = changeInstruction(prompt);
-    await registry.savePending(params.uid, params.conversationId, project, instruction);
+    await registry.savePending(params.uid, params.conversationId, project, instruction || changeInstruction(prompt));
+    // "faz agora", "sem perguntar", "urgente": começa direto, sem esperar o "sim".
+    if (startNow) return startPending(service, registry, params);
     const quick = parseTextSwap(instruction);
     const what = quick ? `trocar **"${quick.from}"** por **"${quick.to}"**` : `> ${instruction}`;
     return [
       `**${project.name}:** ${quick ? what : `\n${what}`}`,
       '',
-      `${quick ? 'Leva poucos minutos.' : 'Leva de 20 a 90 minutos.'} Responda **"pode começar"** (ou **"cancela o pedido"**).`,
+      `${quick ? 'Leva poucos minutos.' : 'Eu aviso aqui o Pull Request assim que ele abrir.'} Responda **"pode começar"** (ou "sim", "pode", "manda") — ou **"cancela o pedido"**.`,
     ].join('\n');
   }
   return null;
+}
+
+const normalizedDiffers = (a: string, b: string) => {
+  const n = (x: string) => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return n(a) !== n(b);
+};
+
+/** Começa o pedido que estava esperando (cria o trabalho e aciona o executor). */
+async function startPending(service: ExternalAuditService, registry: ProjectRegistry, params: { uid: string; tenantId: string; conversationId: string }): Promise<string | null> {
+  const pending = await registry.takePending(params.uid, params.conversationId);
+  if (!pending) return null;
+  const running = (await service.forConversation(params.uid, params.conversationId))
+    .find(a => (a.status === 'queued' || a.status === 'running') && a.source.type === 'github' && a.source.owner === pending.owner && a.source.repo === pending.repo);
+  if (running) return `Já tem um trabalho ${running.status === 'running' ? 'rodando' : 'na fila'} em **${running.label}** nesta conversa. Espere ele terminar e peça de novo, para os dois não mexerem nos mesmos arquivos.`;
+  const created = await service.create({ uid: params.uid, tenantId: params.tenantId, conversationId: params.conversationId,
+    source: { type: 'github', owner: pending.owner, repo: pending.repo, ref: null, url: `https://github.com/${pending.owner}/${pending.repo}` }, target: null,
+    change: { instruction: pending.instruction, projectName: pending.projectName } });
+  return formatChangeStarted(pending.projectName, created.label, pending.instruction, Boolean(created.dispatch?.success), created.dispatch?.message || '');
+}
+
+async function listReport(registry: ProjectRegistry, uid: string): Promise<string> {
+  const projects = await registry.list(uid);
+  return `📁 **Seus projetos (${projects.length}):**\n${projects.map(p => `- **${p.name}** — ${p.repo ? `\`${p.owner}/${p.repo}\`` : 'sem repositório cadastrado'}${p.siteUrl ? ` · ${p.siteUrl}` : ''}${p.androidPackage ? ` · app ${p.androidPackage}` : ''}`).join('\n')}\n\n` +
+    'Para cadastrar ou completar: **"projeto Froc X: repo https://github.com/dono/repo site https://... app com.exemplo.app"**. Para tirar: **"remova o projeto Froc X"**.\n' +
+    'Depois é só pedir do seu jeito, com o nome do projeto: **"no Froc Rota, adicione …"**, **"o login do Musa não funciona"**, **"confira o site do Froc Sobrenatural"**.';
+}
+
+async function readinessReport(service: ExternalAuditService, registry: ProjectRegistry, uid: string, fetcher: typeof fetch): Promise<string> {
+  // Sem IA: só confere se o Froc IA consegue abrir PR em cada projeto e se o site responde.
+  const projects = await registry.list(uid);
+  const lines: string[] = [];
+  for (const p of projects) {
+    const repo = p.repo && p.owner ? await writeAccess(service, p.owner, p.repo) : null;
+    const site = p.siteUrl ? await siteResponds(p.siteUrl, fetcher) : null;
+    const status = repo?.ok === true && site !== false ? '✅' : repo?.ok === false ? '❌' : '⚠️';
+    const repoText = !p.repo ? 'sem repositório cadastrado (só conferência do site)'
+      : repo?.ok === true ? 'pode receber pedidos (Froc IA tem permissão de abrir PR)'
+        : repo?.ok === false ? `**sem permissão de abrir PR**: ${repo.reason}` : `repositório cadastrado; ${repo?.reason}`;
+    lines.push(`- ${status} **${p.name}** — ${repoText}${p.siteUrl ? ` · site ${site ? 'no ar' : 'NÃO respondeu'}` : ''}`);
+  }
+  const blocked = lines.filter(l => l.startsWith('- ❌')).length;
+  return `🔎 **Prontidão para pedidos (não gasta crédito de IA):**\n${lines.join('\n')}\n\n` +
+    (blocked ? `Corrija os ❌ antes de pedir nesses projetos: sem a permissão, o executor faria o trabalho e não conseguiria abrir o PR.` : 'Tudo pronto: os projetos com ✅ podem receber pedidos.') +
+    '\n\n"meus projetos", "confira o site do X" e este teste não usam a IA. Só a auditoria e o pedido (depois do "pode começar") usam.';
 }
 
 /** O Froc IA consegue abrir PR neste repositório? (GitHub App ou token com escrita) */
@@ -297,7 +364,9 @@ export function auditProgressText(audit: ExternalAuditDoc, now: number): string 
   }
   return `A auditoria de **${audit.label}** está rodando (pedida ${since}). ` +
     (audit.messageCount ? `Já escrevi ${audit.messageCount} atualização(ões) acima; ` : 'O executor já pegou o pedido; ') +
-    'as próximas etapas aparecem aqui sozinhas. Instalar, testar e corrigir um projeto inteiro costuma levar de 20 a 90 minutos (projetos grandes podem passar disso; o limite é de 3 horas).';
+    (audit.change
+      ? 'o link do Pull Request aparece aqui assim que ele abrir. O executor instala o projeto, faz o pedido e roda os testes e o build antes de entregar (nada vai sem conferir).'
+      : 'as próximas etapas aparecem aqui sozinhas. Instalar, testar e corrigir um projeto inteiro costuma levar de 20 a 90 minutos (projetos grandes podem passar disso; o limite é de 3 horas).');
 }
 
 export interface ActionsRun { id: number; status: string; conclusion: string | null; event: string; createdAt: string; url: string; failedStep?: string | null }
