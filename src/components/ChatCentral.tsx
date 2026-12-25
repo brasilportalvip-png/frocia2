@@ -1,6 +1,7 @@
 import { plainSupportedText } from '../services/citationText';
 import React, {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState
 } from 'react';
@@ -222,6 +223,15 @@ export const ChatCentral: React.FC<
   onOpenArtifact
 }) => {
   const [inputText, setInputText] = useState('');
+  const messageInputRef = useRef<HTMLTextAreaElement>(null);
+
+  // A caixa cresce com o texto; a rolagem só aparece ao passar da altura máxima.
+  useLayoutEffect(() => {
+    const input = messageInputRef.current;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${input.scrollHeight}px`;
+  }, [inputText]);
   const [attachedFiles, setAttachedFiles] =
     useState<UploadedFile[]>([]);
   const [isAttachmentMenuOpen, setIsAttachmentMenuOpen] =
@@ -2104,6 +2114,8 @@ await onSendMessage(
               />
 
               <textarea
+                ref={messageInputRef}
+                aria-label="Mensagem para Froc.IA — Inteligência Automática"
                 value={inputText}
                 onChange={(event) => {
                   setInputText(event.target.value);
@@ -2122,8 +2134,8 @@ await onSendMessage(
                 disabled={
                   isGenerating || isPreparingAttachment
                 }
-                placeholder="Mensagem para Froc.IA — Inteligência Automática"
-                className="max-h-36 min-h-10 flex-1 resize-none bg-transparent px-2 py-2.5 text-sm leading-relaxed text-white placeholder:text-white/28 focus:outline-none disabled:opacity-60"
+                placeholder="Fale com a Froc.IA"
+                className="max-h-36 min-h-10 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2.5 text-sm leading-relaxed text-white placeholder:text-white/28 focus:outline-none disabled:opacity-60"
               />
 
               <button

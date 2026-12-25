@@ -1,22 +1,7 @@
 import templatePackage from "./templates/package.json" with { type: "json" };
+import templateLock from "./templates/package-lock.json" with { type: "json" };
 import { createHash } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { ProfessionalBundle, sourceDigest } from "./professionalContract.js";
-
-function loadOptionalTemplateLock(): string | null {
-  try {
-    const dir = path.dirname(fileURLToPath(import.meta.url));
-    const lockPath = path.join(dir, "templates", "package-lock.json");
-    if (fs.existsSync(lockPath)) {
-      return fs.readFileSync(lockPath, "utf-8");
-    }
-  } catch {
-    // Ignore when lockfile is not bundled in this environment.
-  }
-  return null;
-}
 export interface ProjectFile {
   path: string;
   content: string;
@@ -52,10 +37,9 @@ export function scaffoldProject(
     .filter((v) => v.visibility === "public")
     .map((v) => v.name);
   const key = createHash("sha256").update(projectKey).digest("hex");
-  const templateLockRaw = loadOptionalTemplateLock();
   const extra: Record<string, string> = {
     "package.json": JSON.stringify(templatePackage, null, 2),
-    ...(templateLockRaw ? { "package-lock.json": templateLockRaw } : {}),
+    "package-lock.json": JSON.stringify(templateLock, null, 2),
     ".gitignore":
       "node_modules\ndist\n.env*\nplaywright-report\ntest-results\n",
     "tsconfig.json": JSON.stringify(
