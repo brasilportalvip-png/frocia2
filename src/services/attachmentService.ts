@@ -795,34 +795,6 @@ export async function createDataUrlAttachment(input: {
 }
 
 
-const TEXT_ATTACHMENT_MAX_CHARS = 30_000;
-
-/** Conteúdo dos anexos de texto para o criador de sites, e os nomes dos que ele não consegue ler. */
-export function readTextAttachments(files: UploadedFile[]): { text: string; unread: string[] } {
-  const blocks: string[] = [];
-  const unread: string[] = [];
-  let remaining = TEXT_ATTACHMENT_MAX_CHARS;
-
-  for (const file of files) {
-    const mime = String(file.mime || '').toLowerCase();
-    const isText = mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml';
-    let content = file.contentText || '';
-    if (!content && isText && file.contentBase64) {
-      const bytes = Uint8Array.from(atob(file.contentBase64), (char) => char.charCodeAt(0));
-      content = new TextDecoder().decode(bytes);
-    }
-    if (!content.trim() || remaining <= 0) {
-      unread.push(file.name);
-      continue;
-    }
-    const excerpt = content.slice(0, remaining);
-    remaining -= excerpt.length;
-    blocks.push(`[Arquivo anexado: ${file.name}${excerpt.length < content.length ? ' (trecho inicial)' : ''}]\n${excerpt}`);
-  }
-
-  return { text: blocks.join('\n\n'), unread };
-}
-
 export function toAIAttachmentPayloads(
   files: UploadedFile[]
 ): AIAttachmentPayload[] {

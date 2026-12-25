@@ -44,6 +44,8 @@ export type SiteCommandHandler = (
 ) => SiteCommandResult | void | Promise<SiteCommandResult | void>;
 
 export interface SiteCommandOutcome extends SiteCommandResult {
+  /** Já existe uma janela com os botões: o aviso escrito cobriria o botão de confirmar. */
+  hasWindow?: boolean;
   commandId: string;
   /** 'system': pedido de confirmação gerado pelo próprio site (ex.: custo de imagem). */
   source: ParsedSiteCommand['source'] | 'system';
@@ -124,6 +126,7 @@ export function requestSiteConfirmation(options: {
   onConfirm: () => void | Promise<void>;
   onCancel?: () => void;
   confirmedMessage?: string;
+  hasWindow?: boolean;
 }): () => void {
   pending = {
     key: options.key,
@@ -142,6 +145,7 @@ export function requestSiteConfirmation(options: {
     source: 'system',
     ok: true,
     needsConfirmation: true,
+    hasWindow: options.hasWindow,
     message: `Confirma ${options.summary}? Diga "confirmar" ou "cancelar".`,
     spoken: options.spoken || `Confirma ${options.summary}? Diga confirmar ou cancelar.`,
   });
