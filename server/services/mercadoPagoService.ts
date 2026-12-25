@@ -163,7 +163,7 @@ export class MercadoPagoService {
     } catch (error: any) {
       console.error('❌ Erro no Mercado Pago SDK ao criar Pix:', error?.message || error);
       throw new PaymentCreationError(
-        `Nao foi possivel iniciar o pagamento com o provedor: ${error?.message || 'Erro desconhecido'}`
+        'O Mercado Pago não conseguiu gerar o Pix agora. Nada foi cobrado. Tente novamente em instantes.'
       );
     }
   }
@@ -221,7 +221,7 @@ export class MercadoPagoService {
     } catch (error: any) {
       console.error('❌ Erro no Mercado Pago SDK ao criar Cartão:', error?.message || error);
       throw new PaymentCreationError(
-        `Não foi possível processar o pagamento com cartão: ${error?.message || 'Erro desconhecido'}`
+        'O Mercado Pago não conseguiu processar o cartão agora. Confira os dados ou tente novamente em instantes.'
       );
     }
   }

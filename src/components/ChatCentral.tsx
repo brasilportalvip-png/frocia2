@@ -5,6 +5,7 @@ import React, {
   useRef,
   useState
 } from 'react';
+import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getProgressiveSpeechOpening, normalizeTextForSpeech, splitTextForProgressiveSpeech } from '../services/voicePreferenceService';
@@ -229,8 +230,14 @@ export const ChatCentral: React.FC<
   useLayoutEffect(() => {
     const input = messageInputRef.current;
     if (!input) return;
-    input.style.height = 'auto';
-    input.style.height = `${input.scrollHeight}px`;
+    const fit = () => {
+      input.style.height = 'auto';
+      input.style.height = `${input.scrollHeight}px`;
+    };
+    fit();
+    // Girar o celular ou redimensionar a janela muda a quebra de linha do texto.
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
   }, [inputText]);
   const [attachedFiles, setAttachedFiles] =
     useState<UploadedFile[]>([]);
@@ -2186,6 +2193,8 @@ await onSendMessage(
         </div>
       </div>
 
+      {/* Fora do estúdio: dentro dele o cabeçalho cobria o topo (e o botão de fechar) das janelas. */}
+      {createPortal(<>
       <CameraScannerModal
         isOpen={isCameraOpen}
         onClose={() => setIsCameraOpen(false)}
@@ -2275,6 +2284,7 @@ await onSendMessage(
           setIsKnowledgeBaseOpen(false);
         }}
       />
+      </>, document.body)}
     </section>
   );
 };

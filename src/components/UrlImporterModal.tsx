@@ -495,7 +495,7 @@ export const UrlImporterModal: React.FC<UrlImporterModalProps> = ({
           </p>
         )}
 
-        <div className="flex items-center justify-end gap-3 border-t border-white/10 pt-4">
+        <div className="flex flex-col-reverse gap-3 border-t border-white/10 pt-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end [&>button]:justify-center">
           <button
             type="button"
             onClick={handleClose}

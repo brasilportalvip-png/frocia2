@@ -825,9 +825,11 @@ if (availableBefore < amount) {
       let reservedBefore = 0;
       let consumedBefore = 0;
       let refundedBefore = 0;
+      let debtBefore = 0;
 
       if (userSnap.exists) {
         const uData = userSnap.data() || {};
+        debtBefore = Math.max(0, Number(uData.creditDebt ?? 0));
         availableBefore = Number(uData.creditsAvailable ?? uData.creditsRemaining ?? 0);
         purchasedBefore = Number(uData.creditsPurchased ?? 0);
         reservedBefore = Number(uData.creditsReserved ?? 0);
@@ -835,7 +837,11 @@ if (availableBefore < amount) {
         refundedBefore = Number(uData.creditsRefunded ?? 0);
       }
 
-      const availableAfter = availableBefore + totalCredits;
+      // Uma compra nova quita primeiro a dívida de um estorno anterior e desbloqueia a carteira;
+      // antes, quem pagava de novo recebia créditos que nunca conseguia usar.
+      const debtSettled = Math.min(debtBefore, totalCredits);
+      const debtAfter = debtBefore - debtSettled;
+      const availableAfter = availableBefore + totalCredits - debtSettled;
       const purchasedAfter = purchasedBefore + totalCredits;
 
       assertWalletInvariants({
@@ -852,6 +858,13 @@ if (availableBefore < amount) {
           creditsAvailable: availableAfter,
           creditsRemaining: availableAfter,
           creditsPurchased: purchasedAfter,
+          ...(debtSettled > 0
+            ? {
+                creditDebt: debtAfter,
+                walletRestricted: debtAfter > 0,
+                ...(debtAfter === 0 ? { walletRestrictionReason: null } : {}),
+              }
+            : {}),
           updatedAt: FieldValue.serverTimestamp(),
         });
       } else {
@@ -890,6 +903,7 @@ if (availableBefore < amount) {
         reservedBefore,
         reservedAfter: reservedBefore,
         operation: `Compra de pacote: +${baseCredits} creditos (+${bonusCredits} bonus)`,
+        ...(debtSettled > 0 ? { debtSettled, creditDebtBefore: debtBefore, creditDebtAfter: debtAfter } : {}),
         payloadHash,
         status: 'confirmed',
         idempotencyKey,
