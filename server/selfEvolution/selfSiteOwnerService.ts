@@ -25,7 +25,7 @@ const githubSpeech = (prompt: string) => normalize(prompt).replace(/\b(?:git[ -]
 // execucao ficam em imperativo/infinitivo para nao confundir "executou" (passado,
 // pergunta de status) com "execute" (ordem).
 const evolutionNoun = /\b(?:auto[ -]?evolu\w*|alta[ -]?evolu\w*|auto[ -]?aperfeicoa\w*|auto[ -]?melhoria|auto[ -]?manutencao|auto[ -]?correcao|auto[ -]?atualiza\w*|auto[ -]?reparo|auto[ -]?aprimora\w*|self[ -]?(?:evolution|evolving|improvement|improving|maintenance|healing|repair|update)|evolucao (?:autonoma|supervisionada)|manutencao (?:autonoma|supervisionada)|ciclos? de (?:evolucao|autoevolucao)|(?:motor|modulo|runner|executor|worker|painel|rotina|fluxo|pipeline|processo) de (?:evolucao|autoevolucao)|agentes? de (?:evolucao|autoevolucao|inovacao)|comite de (?:evolucao|especialistas)|candidatos? de evolucao)\b/;
-const evolutionRunVerb = /\b(?:atualize|atualizar|evolua|evoluir|melhore|melhorar|aprimore|aprimorar|otimize|otimizar|aperfeicoe|aperfeicoar|execute|executar|rode|rodar|inicie|iniciar|dispare|disparar|acione|acionar|aplique|aplicar|faca|fazer|gere|gerar|lance|lancar|realize|realizar|comece|comecar|corrija|corrigir|conserte|consertar|arrume|arrumar|repare|reparar|resolva|resolver|implemente|implementar|utilize|utilizar|use|usar|puxe|puxar|solicite|solicitar|libere|liberar|trabalhe|trabalhar|dispense)\b|\b(?:quero|queria|preciso|peco|pedi|pedir|solicito|gostaria|desejo|necessito|vamos|bora|pode|podia|poderia|consegue)\b.{0,40}\b(?:atualizacao|atualizacoes|atualizar|evoluir|melhoria|melhorias|melhorar|aprimorar|otimizar|executar|rodar|iniciar|corrigir|gerar|fazer|aplicar|ativar)\b/;
+const evolutionRunVerb = /\b(?:atualize|atualizar|evolua|evoluir|melhore|melhorar|aprimore|aprimorar|otimize|otimizar|aperfeicoe|aperfeicoar|execute|executar|rode|rodar|inicie|iniciar|dispare|disparar|acione|acionar|aplique|aplicar|faca|fazer|gere|gerar|lance|lancar|realize|realizar|comece|comecar|corrija|corrigir|conserte|consertar|arrume|arrumar|repare|reparar|resolva|resolver|implemente|implementar|utilize|utilizar|use|usar|puxe|puxar|solicite|solicitar|libere|liberar|trabalhe|trabalhar|dispense)\b|\b(?:quero|queria|preciso|peco|pedi|pedir|solicito|gostaria|desejo|necessito|vamos|bora|pode|podia|poderia|consegue)\b.{0,40}\b(?:atualizacao|atualizacoes|atualizar|evoluir|melhoria|melhorias|melhorar|aprimorar|otimizar|executar|rodar|iniciar|corrigir|gerar|fazer|aplicar|ativar|arrumar|arrume|consertar|conserte|reparar|repare)\b/;
 const evolutionStatusWord = /\b(?:status|estado|situacao|como (?:esta|foi|anda|andam)|funcion\w*|ativ[ao]s?|ligad[ao]s?|desligad[ao]s?|resultado|ultim[ao]s?|relatorio|historico|logs?|erros?|falh\w*|pendent\w*|fila|quando|qual|quais|quanto\w*|mostr\w*|veja|ver|verific\w*|confir\w*|consult\w*|list\w*|acesso|permiss\w*|conectad\w*|configurad\w*|habilitad\w*)\b/;
 const evolutionNegation = /\b(?:nao|nunca|sem|evite|pare de|deixe de)\b.{0,30}\b(?:atualiz|evolu|melhor|aprimor|otimiz|execut|rod|inici|dispar|acion|aplic|fac|fazer|ger|lanc|realiz|comec|corrij|corrig|consert|arrum|repar|resolv|implement|utiliz|us[ae]r?\b)/;
 const evolutionQuestionStart = /^\s*(?:como|por\s*que|o\s+que|qual|quais|quando|quanto\w*|onde|quem|sera que|voce sabe|me diga|me mostre|mostre|explique)\b/;
@@ -88,7 +88,7 @@ export function isOwnSiteRequest(prompt: string, recentMessages: OwnerMessage[] 
   if (isOwnSiteChangesQuestion(prompt, recentMessages)) return true;
   const priorOwnerTopic = recentMessages.filter(message => message.role === 'user' && message.content !== prompt)
     .slice(-5).some(message => ownSite.test(normalize(message.content)) || isOwnSiteCapabilityQuestion(message.content));
-  return priorOwnerTopic && (isOwnSiteAccessFollowUp(prompt) || /\b(?:github|vercel|agentes|site|repositorio|commit|push|deploy|correcoes|corrija|conserta|conserte|arrume|repare|auditoria|varredura|isso|tudo)\b/.test(text));
+  return priorOwnerTopic && (isOwnSiteAccessFollowUp(prompt) || /\b(?:github|vercel|agentes|site|repositorio|commit|push|deploy|correcoes|corrija|conserta|conserte|arrume|arruma|repare|auditoria|varredura|isso|tudo)\b/.test(text));
 }
 
 function commandText(prompt: string): string {
@@ -103,7 +103,7 @@ export function requestsOwnSiteAction(prompt: string, recentMessages: OwnerMessa
   const evolutionText = githubSpeech(commandText(prompt));
   if (evolutionNoun.test(evolutionText) && evolutionRunVerb.test(evolutionText) &&
       !evolutionNegation.test(evolutionText) && !evolutionQuestionStart.test(evolutionText)) return true;
-  return /\b(?:corrija|corrige|conserte|conserta|arrume|arruma|repare|resolva|audite|varra)\b|\b(?:faca|execute|inicie|rode|aplique)\b.{0,70}\b(?:varredura|auditoria|correcao|correcoes|manutencao)\b|\b(?:quero|pode)\b.{0,30}\b(?:corrigir|consertar|reparar|arrumar)\b/.test(text);
+  return /\b(?:corrija|corrige|conserte|conserta|arrume|arruma|repare|resolva|audite|varra)\b|\b(?:faca|execute|inicie|rode|aplique)\b.{0,70}\b(?:varredura|auditoria|correcao|correcoes|manutencao)\b|\b(?:quero|queria|preciso|pode|podia|poderia|vamos|bora)\b.{0,40}\b(?:corrigir|corrija|consertar|conserte|reparar|repare|arrumar|arrume)\b/.test(text);
 }
 
 export function requestedOwnSiteToggle(prompt: string, recentMessages: OwnerMessage[] = []): boolean | null {
