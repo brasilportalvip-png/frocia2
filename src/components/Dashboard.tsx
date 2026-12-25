@@ -149,8 +149,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
         )}
 
         {/* Navigation Tabs Header */}
-        <div className="flex items-center justify-between border-b border-white/10 pb-4">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-col gap-3 border-b border-white/10 pb-4 md:flex-row md:items-center md:justify-between">
+          <div className="flex flex-wrap items-center gap-3">
             <button
               onClick={() => setActiveTab('projects')}
               className={`flex items-center gap-2 px-4 py-2 rounded-2xl text-xs font-bold transition-all ${
@@ -159,7 +159,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   : 'glass-button text-white/60 hover:text-white'
               }`}
             >
-              <FolderOpen className="w-4 h-4 text-pink-400" />
+              <FolderOpen className="w-4 h-4 shrink-0 text-pink-400" />
               <span>Meus Projetos ({savedSites.length})</span>
             </button>
 
@@ -171,7 +171,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   : 'glass-button text-white/60 hover:text-white'
               }`}
             >
-              <User className="w-4 h-4 text-amber-300" />
+              <User className="w-4 h-4 shrink-0 text-amber-300" />
               <span>Meu Perfil & Configurações</span>
             </button>
           </div>
