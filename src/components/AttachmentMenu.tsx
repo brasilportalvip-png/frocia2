@@ -215,6 +215,7 @@ export const AttachmentMenu: React.FC<
         <button
           type="button"
           onClick={onClose}
+          aria-label="Fechar anexos"
           className="rounded-full p-1 text-white/50 hover:text-white"
         >
           <X className="h-4 w-4" />

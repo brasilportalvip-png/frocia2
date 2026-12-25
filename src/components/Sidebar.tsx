@@ -37,20 +37,12 @@ import {
   ChatMessage,
   Conversation,
   GeneratedSite,
-  KnowledgeBase,
   SiteTemplate,
   UploadedFile
 } from '../types';
 import { STARTER_TEMPLATES } from '../data/templates';
-import { AttachmentMenu } from './AttachmentMenu';
-import { CameraScannerModal } from './CameraScannerModal';
-import { VoiceRecorderModal } from './VoiceRecorderModal';
-import { UrlImporterModal } from './UrlImporterModal';
-import { CodeSnippetModal } from './CodeSnippetModal';
-import { ZipInspectorModal } from './ZipInspectorModal';
-import { KnowledgeBaseModal } from './KnowledgeBaseModal';
 import { MascotWidget } from './MascotWidget';
-import { useSiteCommand } from '../services/siteCommandBus';
+import { runSiteCommand, useSiteCommand } from '../services/siteCommandBus';
 
 const WHATSAPP_SUPPORT_URL =
   'https://chat.whatsapp.com/JqXdWPrCVxz1NC9dXyMdso?s=cl&p=a&ilr=2&amv=1';
@@ -147,35 +139,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       'Área de apresentação'
     ]);
 
-  const [attachedFiles, setAttachedFiles] =
-    useState<UploadedFile[]>([]);
-  const [isAttachmentMenuOpen, setIsAttachmentMenuOpen] =
-    useState(false);
-  const [toolNotice, setToolNotice] =
-    useState<string | null>(null);
-
   const [isSupportOpen, setIsSupportOpen] =
     useState(false);
   const supportRef = useRef<HTMLDivElement>(null);
-
-  const [isCameraOpen, setIsCameraOpen] =
-    useState(false);
-  const [isVoiceOpen, setIsVoiceOpen] =
-    useState(false);
-  const [isUrlModalOpen, setIsUrlModalOpen] =
-    useState(false);
-  const [urlModalDefaultType, setUrlModalDefaultType] =
-    useState<'url' | 'github'>('url');
-  const [isCodeModalOpen, setIsCodeModalOpen] =
-    useState(false);
-  const [isZipModalOpen, setIsZipModalOpen] =
-    useState(false);
-  const [selectedZipForInspect, setSelectedZipForInspect] =
-    useState<UploadedFile | null>(null);
-  const [isKbModalOpen, setIsKbModalOpen] =
-    useState(false);
-  const [knowledgeBases, setKnowledgeBases] =
-    useState<KnowledgeBase[]>([]);
 
   useEffect(() => {
     const handlePointerDown = (event: MouseEvent) => {
@@ -190,7 +156,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setIsSupportOpen(false);
-        setIsAttachmentMenuOpen(false);
       }
     };
 
@@ -303,16 +268,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   });
 
   useSiteCommand('ui.close', () => {
-    const wasOpen = isSupportOpen || isAttachmentMenuOpen || isCameraOpen || isVoiceOpen ||
-      isUrlModalOpen || isCodeModalOpen || isZipModalOpen || isKbModalOpen;
+    const wasOpen = isSupportOpen;
     setIsSupportOpen(false);
-    setIsAttachmentMenuOpen(false);
-    setIsCameraOpen(false);
-    setIsVoiceOpen(false);
-    setIsUrlModalOpen(false);
-    setIsCodeModalOpen(false);
-    setIsZipModalOpen(false);
-    setIsKbModalOpen(false);
     return { ok: wasOpen, message: '' };
   });
 
@@ -341,103 +298,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
       colorPalette,
       tone,
       features: selectedFeatures
-    }, attachedFiles);
+    });
 
     setPrompt('');
-    setAttachedFiles([]);
   };
 
-  const processNativeFiles = (files: File[]) => {
-    const newFiles: UploadedFile[] = files.map(
-      (file, index) => {
-        const normalizedName = file.name.toLowerCase();
-        const isZip =
-          normalizedName.endsWith('.zip') ||
-          normalizedName.endsWith('.tar.gz');
-        const isImage = file.type.startsWith('image/');
-        const isAudio = file.type.startsWith('audio/');
-        const isVideo = file.type.startsWith('video/');
-
-        return {
-          id: `file-${Date.now()}-${index}`,
-          name: file.name,
-          size: file.size,
-          type: isZip
-            ? 'zip'
-            : isImage
-              ? 'image'
-              : isAudio
-                ? 'audio'
-                : isVideo
-                  ? 'video'
-                  : 'document',
-          status: 'ready',
-          progress: 100,
-          mime: file.type || 'application/octet-stream',
-          dataUrl: isImage
-            ? URL.createObjectURL(file)
-            : undefined
-        };
-      }
-    );
-
-    setAttachedFiles((current) => [
-      ...current,
-      ...newFiles
-    ]);
-
-    const zipFile = newFiles.find(
-      (file) => file.type === 'zip'
-    );
-
-    if (zipFile) {
-      setSelectedZipForInspect(zipFile);
-      setIsZipModalOpen(true);
-    }
-
-    setToolNotice(
-      `${newFiles.length} arquivo(s) preparado(s) no laboratório.`
-    );
-  };
-
-  const handleAttachmentOption = (optionId: string) => {
-    setToolNotice(null);
-
-    if (optionId === 'camera') {
-      setIsCameraOpen(true);
-      return;
-    }
-
-    if (optionId === 'mic') {
-      setIsVoiceOpen(true);
-      return;
-    }
-
-    if (optionId === 'url') {
-      setUrlModalDefaultType('url');
-      setIsUrlModalOpen(true);
-      return;
-    }
-
-    if (optionId === 'github') {
-      setUrlModalDefaultType('github');
-      setIsUrlModalOpen(true);
-      return;
-    }
-
-    if (optionId === 'code') {
-      setIsCodeModalOpen(true);
-      return;
-    }
-
-    if (optionId === 'project_files') {
-      setIsKbModalOpen(true);
-      return;
-    }
-
-    setToolNotice(
-      'Esta ferramenta está preservada no laboratório e será conectada ao processamento real.'
-    );
+  // As ferramentas abrem dentro da conversa: o arquivo escolhido vai junto na mensagem.
+  const openChatTool = (id: string) => {
+    onCloseMobile?.();
+    void runSiteCommand({ id, params: {}, source: 'local' }, { quiet: true });
   };
 
   const menuItems: Array<{
@@ -833,6 +702,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
 
               <textarea
+                aria-label="Descrição do projeto"
                 value={prompt}
                 onChange={(event) => {
                   setPrompt(event.target.value);
@@ -843,6 +713,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               />
 
               <select
+                aria-label="Tipo de projeto"
                 value={category}
                 onChange={(event) => {
                   setCategory(event.target.value);
@@ -867,6 +738,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </select>
 
               <input
+                aria-label="Paleta de cores"
                 value={colorPalette}
                 onChange={(event) => {
                   setColorPalette(event.target.value);
@@ -876,6 +748,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               />
 
               <select
+                aria-label="Tom do projeto"
                 value={tone}
                 onChange={(event) => {
                   setTone(event.target.value);
@@ -988,10 +861,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <section className="space-y-3">
               <div>
                 <h2 className="text-sm font-black text-white">
-                  Laboratório avançado
+                  Ferramentas de IA
                 </h2>
                 <p className="mt-1 text-[10px] leading-relaxed text-white/42">
-                  Ferramentas preservadas para integração completa.
+                  O que você escolher entra direto na sua conversa com a Froc.IA.
                 </p>
               </div>
 
@@ -999,108 +872,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <ToolButton
                   icon={Camera}
                   label="Câmera"
-                  onClick={() => setIsCameraOpen(true)}
+                  onClick={() => openChatTool('tool.camera')}
                 />
                 <ToolButton
                   icon={Mic}
                   label="Voz"
-                  onClick={() => setIsVoiceOpen(true)}
+                  onClick={() => openChatTool('tool.voiceRecorder')}
                 />
                 <ToolButton
                   icon={Code2}
                   label="Código"
-                  onClick={() => setIsCodeModalOpen(true)}
+                  onClick={() => openChatTool('tool.code')}
                 />
                 <ToolButton
                   icon={FileArchive}
                   label="Projeto ZIP"
-                  onClick={() =>
-                    setIsAttachmentMenuOpen(true)
-                  }
+                  onClick={() => openChatTool('tool.attachments')}
                 />
                 <ToolButton
                   icon={Globe}
                   label="Importar URL"
-                  onClick={() => {
-                    setUrlModalDefaultType('url');
-                    setIsUrlModalOpen(true);
-                  }}
+                  onClick={() => openChatTool('tool.url')}
                 />
                 <ToolButton
                   icon={Github}
                   label="GitHub"
-                  onClick={() => {
-                    setUrlModalDefaultType('github');
-                    setIsUrlModalOpen(true);
-                  }}
+                  onClick={() => openChatTool('tool.github')}
                 />
                 <ToolButton
                   icon={Database}
-                  label="Base RAG"
-                  onClick={() => setIsKbModalOpen(true)}
+                  label="Documentos"
+                  onClick={() => openChatTool('tool.knowledge')}
                 />
                 <ToolButton
                   icon={Paperclip}
                   label="Anexos"
-                  onClick={() =>
-                    setIsAttachmentMenuOpen(
-                      (current) => !current
-                    )
-                  }
+                  onClick={() => openChatTool('tool.attachments')}
                 />
               </div>
-
-              <div className="relative">
-                <AttachmentMenu
-                  isOpen={isAttachmentMenuOpen}
-                  onClose={() =>
-                    setIsAttachmentMenuOpen(false)
-                  }
-                  onSelectOption={handleAttachmentOption}
-                  onFileSelectNative={(event) => {
-                    if (event.target.files) {
-                      processNativeFiles(
-                        Array.from(event.target.files)
-                      );
-                    }
-                  }}
-                />
-              </div>
-
-              {toolNotice && (
-                <div className="rounded-xl border border-amber-300/20 bg-amber-300/8 p-3 text-[10px] leading-relaxed text-amber-100/75">
-                  {toolNotice}
-                </div>
-              )}
-
-              {attachedFiles.length > 0 && (
-                <div className="space-y-1.5">
-                  {attachedFiles.map((file) => (
-                    <div
-                      key={file.id}
-                      className="flex items-center gap-2 rounded-xl border border-white/8 bg-white/[0.025] p-2 text-[10px]"
-                    >
-                      <Paperclip className="h-3 w-3 shrink-0 text-amber-300" />
-                      <span className="min-w-0 flex-1 truncate text-white/65">
-                        {file.name}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAttachedFiles((current) =>
-                            current.filter(
-                              (item) => item.id !== file.id
-                            )
-                          );
-                        }}
-                        className="text-white/35 hover:text-white"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
             </section>
           )}
         </div>
@@ -1194,83 +1003,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
       </div>
-
-      <CameraScannerModal
-        isOpen={isCameraOpen}
-        onClose={() => setIsCameraOpen(false)}
-        onCapture={(file) => {
-          setAttachedFiles((current) => [
-            ...current,
-            file
-          ]);
-        }}
-      />
-
-      <VoiceRecorderModal
-        isOpen={isVoiceOpen}
-        onClose={() => setIsVoiceOpen(false)}
-        onCaptureAudio={(file) => {
-          setAttachedFiles((current) => [
-            ...current,
-            file
-          ]);
-        }}
-      />
-
-      <UrlImporterModal
-        isOpen={isUrlModalOpen}
-        onClose={() => setIsUrlModalOpen(false)}
-        onImport={(file) => {
-          setAttachedFiles((current) => [
-            ...current,
-            file
-          ]);
-        }}
-        defaultType={urlModalDefaultType}
-      />
-
-      <CodeSnippetModal
-        isOpen={isCodeModalOpen}
-        onClose={() => setIsCodeModalOpen(false)}
-        onAddCode={(file) => {
-          setAttachedFiles((current) => [
-            ...current,
-            file
-          ]);
-        }}
-      />
-
-      <ZipInspectorModal
-        isOpen={isZipModalOpen}
-        onClose={() => setIsZipModalOpen(false)}
-        initialFile={selectedZipForInspect}
-        onConvertProject={(analysis) => {
-          void onGenerateSite({
-            prompt: analysis.architectureSummary,
-            category: 'Projeto importado',
-            colorPalette: 'Preservar identidade original',
-            tone: 'Profissional',
-            features: []
-          });
-        }}
-      />
-
-      <KnowledgeBaseModal
-        isOpen={isKbModalOpen}
-        onClose={() => setIsKbModalOpen(false)}
-        knowledgeBases={knowledgeBases}
-        onCreateKnowledgeBase={(knowledgeBase) => {
-          setKnowledgeBases((current) => [
-            ...current,
-            knowledgeBase
-          ]);
-        }}
-        onSelectBaseForChat={() => {
-          setToolNotice(
-            'Base selecionada para futura conexão com o chat.'
-          );
-        }}
-      />
     </aside>
   </>
   );

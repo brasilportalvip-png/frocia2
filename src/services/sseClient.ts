@@ -57,7 +57,9 @@ export async function streamApiEvents(
     let message = `Erro na transmissão (${response.status}).`;
     try {
       const payload = await response.json();
-      message = payload?.error?.message || payload?.error || message;
+      const error = payload?.error;
+      if (typeof error === 'string') message = error;
+      else if (typeof error?.message === 'string') message = error.message;
     } catch {
       // Mantém a mensagem segura quando a resposta não for JSON.
     }

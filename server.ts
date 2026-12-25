@@ -1,3 +1,4 @@
+import { apiErrorHandler, publicErrorMessage } from './server/lib/asyncErrors.js';
 import { professionalFactoryRouter } from './server/routes/professionalFactoryRoutes.js';
 import { projectVariableRouter } from './server/routes/projectVariableRoutes.js';
 import express, {
@@ -693,7 +694,7 @@ export async function createApp() {
       res.status(isConfigError ? 503 : 500).json({
         error: {
           code: isConfigError ? 'payment_provider_unconfigured' : 'checkout_processing_error',
-          message: err.message || 'Nao foi possivel iniciar o pagamento neste momento.',
+          message: publicErrorMessage(err, 'Não foi possível iniciar o pagamento neste momento.'),
           correlationId: req.correlationId,
         },
       });
@@ -864,7 +865,7 @@ export async function createApp() {
       return res.status(500).json({
         error: {
           code: 'card_payment_failed',
-          message: err.message || 'Erro ao processar pagamento por cartão.',
+          message: publicErrorMessage(err, 'Erro ao processar pagamento por cartão.'),
           correlationId: req.correlationId,
         },
       });
@@ -922,6 +923,14 @@ export async function createApp() {
 
       if (!dataId) {
         await eventRef.update({ processingStatus: 'ignored', resultCode: 'missing_data_id' });
+        return res.status(200).send('OK');
+      }
+
+      // Avisos que não são de pagamento (ex.: merchant_order) não têm cobrança para consultar:
+      // responder erro faria o Mercado Pago reenviar o mesmo aviso sem parar.
+      const topic = type || String(query.topic || '');
+      if (topic && topic !== 'payment') {
+        await eventRef.update({ processingStatus: 'ignored', resultCode: 'unsupported_topic' });
         return res.status(200).send('OK');
       }
 
@@ -1461,6 +1470,8 @@ try {
         },
       });
     });
+
+    app.use('/api', apiErrorHandler);
 
     // Frontend local. Na Vercel, esta aplicação atende somente as rotas /api.
     if (

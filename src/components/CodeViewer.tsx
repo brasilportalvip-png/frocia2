@@ -20,9 +20,10 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({ site, onUpdateHtml }) =>
 
   const handleCopyCode = () => {
     if (!site?.html) return;
-    navigator.clipboard.writeText(site.html);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    navigator.clipboard.writeText(site.html).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }).catch(() => setCopied(false));
   };
 
   const handleApplyEdits = () => {

@@ -27,9 +27,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ site, isOpen, onClose 
   };
 
   const copyCode = () => {
-    navigator.clipboard.writeText(site.html);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    navigator.clipboard.writeText(site.html).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }).catch(() => setCopied(false));
   };
 
   return (

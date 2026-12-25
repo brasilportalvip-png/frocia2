@@ -14,12 +14,23 @@ import {
   Loader2
 } from 'lucide-react';
 import { UserProfile, CreditPackage } from '../types';
-import { getIdToken } from '../lib/firebase';
+import { apiClient } from '../services/apiClient';
 
 interface PricingPageProps {
   user: UserProfile;
+  isAuthenticated: boolean;
+  onRequireAuth: () => void;
   onRefreshProfile?: () => void;
 }
+
+/** Situações em que o Pix não pode mais ser pago: a tela avisa em vez de esperar para sempre. */
+const FINAL_FAILURES: Record<string, string> = {
+  cancelled: 'Este Pix venceu ou foi cancelado. Nada foi cobrado.',
+  rejected: 'O pagamento foi recusado. Nada foi cobrado.',
+  creation_failed: 'O Pix não pôde ser gerado. Nada foi cobrado.',
+  refunded: 'Este pagamento foi devolvido.',
+  charged_back: 'Este pagamento foi contestado e devolvido.',
+};
 
 const formatPriceBrl = (value: number): string =>
   new Intl.NumberFormat('pt-BR', {
@@ -27,9 +38,10 @@ const formatPriceBrl = (value: number): string =>
     currency: 'BRL',
   }).format(value);
 
-export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile }) => {
+export const PricingPage: React.FC<PricingPageProps> = ({ user, isAuthenticated, onRequireAuth, onRefreshProfile }) => {
   const [packages, setPackages] = useState<CreditPackage[]>([]);
   const [isLoadingPackages, setIsLoadingPackages] = useState(true);
+  const [packagesAttempt, setPackagesAttempt] = useState(0);
   const [selectedPkg, setSelectedPkg] = useState<CreditPackage | null>(null);
   
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
@@ -55,11 +67,9 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
   useEffect(() => {
     async function loadPackages() {
       try {
-        const res = await fetch('/api/credits/packages');
-        if (res.ok) {
-          const data = await res.json();
-          if (data.packages && Array.isArray(data.packages)) {
-            setPackages(data.packages.map((p: any) => ({
+        const data = await apiClient<{ packages?: any[] }>('/api/credits/packages');
+        if (data?.packages && Array.isArray(data.packages)) {
+          setPackages(data.packages.map((p: any) => ({
               id: p.id,
               name: p.name,
               credits: p.credits,
@@ -68,9 +78,8 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
               badge: p.badge,
               popular: p.popular,
               features: p.features || [],
-            })));
-            return;
-          }
+          })));
+          return;
         }
       } catch (err) {
         console.warn('Erro ao carregar pacotes do backend:', err);
@@ -78,32 +87,29 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
         setIsLoadingPackages(false);
       }
     }
+    setIsLoadingPackages(true);
     loadPackages();
-  }, []);
+  }, [packagesAttempt]);
 
   // Poll Payment Status
   useEffect(() => {
-    if (!isCheckoutOpen || !activePayment || activePayment.status === 'approved' || activePayment.credited) {
+    if (!isCheckoutOpen || !activePayment || activePayment.status === 'approved' || activePayment.credited || FINAL_FAILURES[activePayment.status]) {
       return;
     }
 
     const intervalId = setInterval(async () => {
       try {
-        const token = await getIdToken();
-        const res = await fetch(`/api/payments/${activePayment.paymentDocumentId}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
+        const data = await apiClient<{ status: string; credited?: boolean }>(
+          `/api/payments/${activePayment.paymentDocumentId}`
+        );
 
-        if (res.ok) {
-          const data = await res.json();
-          if (data.status === 'approved' || data.credited) {
-            setActivePayment((prev) => prev ? { ...prev, status: 'approved', credited: true } : null);
-            if (onRefreshProfile) {
-              onRefreshProfile();
-            }
-          } else {
-            setActivePayment((prev) => prev ? { ...prev, status: data.status } : null);
+        if (data.status === 'approved' || data.credited) {
+          setActivePayment((prev) => prev ? { ...prev, status: 'approved', credited: true } : null);
+          if (onRefreshProfile) {
+            onRefreshProfile();
           }
+        } else {
+          setActivePayment((prev) => prev ? { ...prev, status: data.status } : null);
         }
       } catch (err) {
         console.warn('Erro ao polling status do pagamento:', err);
@@ -114,6 +120,11 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
   }, [isCheckoutOpen, activePayment, onRefreshProfile]);
 
   const handleStartCheckout = async (pkg: CreditPackage) => {
+    if (!isAuthenticated) {
+      onRequireAuth();
+      return;
+    }
+
     setSelectedPkg(pkg);
     setIsCheckoutOpen(true);
     setIsStartingCheckout(true);
@@ -121,28 +132,13 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
     setActivePayment(null);
 
     try {
-      const token = await getIdToken();
-      if (!token) {
-        throw new Error('Você precisa estar autenticado para realizar uma compra.');
-      }
-
-      const res = await fetch('/api/payments/checkout', {
+      const data = await apiClient('/api/payments/checkout', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
         body: JSON.stringify({
           packageId: pkg.id,
           paymentMethod: 'pix',
         }),
       });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Erro ao comunicar com o servidor de pagamento.');
-      }
 
       setActivePayment(data);
     } catch (err: any) {
@@ -183,6 +179,17 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
           <div className="flex items-center justify-center py-20 text-white/50 gap-3">
             <Loader2 className="w-6 h-6 animate-spin text-purple-400" />
             <span>Carregando pacotes oficiais do servidor...</span>
+          </div>
+        ) : packages.length === 0 ? (
+          <div role="alert" className="mx-auto max-w-md space-y-4 rounded-3xl border border-white/10 p-8 text-center text-sm text-white/70">
+            <p>Não foi possível carregar os pacotes agora.</p>
+            <button
+              type="button"
+              onClick={() => setPackagesAttempt((attempt) => attempt + 1)}
+              className="min-h-11 rounded-xl bg-purple-600 px-5 font-bold text-white hover:bg-purple-500"
+            >
+              Tentar novamente
+            </button>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 items-stretch">
@@ -339,6 +346,18 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
                   Concluir
                 </button>
               </div>
+            ) : activePayment && FINAL_FAILURES[activePayment.status] ? (
+              <div role="alert" className="space-y-4 text-center">
+                <AlertCircle className="mx-auto h-8 w-8 text-amber-400" />
+                <p className="text-sm text-white/80">{FINAL_FAILURES[activePayment.status]}</p>
+                <button
+                  type="button"
+                  onClick={() => handleStartCheckout(selectedPkg)}
+                  className="min-h-11 w-full rounded-xl bg-purple-600 font-bold text-white hover:bg-purple-500"
+                >
+                  Gerar novo Pix
+                </button>
+              </div>
             ) : activePayment ? (
               <div className="space-y-4">
                 {/* Official Base64 QR Code */}
@@ -363,9 +382,12 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
                     <button
                       onClick={() => {
                         if (activePayment.qrCode) {
-                          navigator.clipboard.writeText(activePayment.qrCode);
-                          setPixCopied(true);
-                          setTimeout(() => setPixCopied(false), 2000);
+                          navigator.clipboard.writeText(activePayment.qrCode).then(() => {
+                            setPixCopied(true);
+                            setTimeout(() => setPixCopied(false), 2000);
+                          }).catch(() => {
+                            window.prompt('Copie o código Pix:', activePayment.qrCode);
+                          });
                         }
                       }}
                       className="p-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-bold flex items-center gap-1 shrink-0"

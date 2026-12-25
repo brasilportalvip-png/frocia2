@@ -37,6 +37,8 @@ interface DashboardProps {
   onNavigateToPricing: () => void;
   onRefreshProfile?: () => Promise<void>;
   onLogout?: () => void;
+  isAuthenticated: boolean;
+  onRequireAuth: () => void;
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({
@@ -51,6 +53,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onToggleFavorite,
   user,
   onNavigateToPricing,
+  isAuthenticated,
+  onRequireAuth,
   onRefreshProfile,
   onLogout
 }) => {
@@ -164,7 +168,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </button>
 
             <button
-              onClick={() => setActiveTab('profile')}
+              onClick={() => (isAuthenticated ? setActiveTab('profile') : onRequireAuth())}
               className={`flex items-center gap-2 px-4 py-2 rounded-2xl text-xs font-bold transition-all ${
                 activeTab === 'profile'
                   ? 'bg-purple-600 text-white shadow-lg'
@@ -188,7 +192,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         </div>
 
-        {activeTab === 'profile' ? (
+        {activeTab === 'profile' && isAuthenticated ? (
           /* Profile & Account View */
           <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
             {/* User Overview Card */}
@@ -323,6 +327,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <label className="block text-xs font-semibold text-white/70 mb-1.5">Endereço de E-mail (Somente leitura)</label>
                   <input
                     type="email"
+                    aria-label="Endereço de e-mail"
                     disabled
                     value={user.email}
                     className="w-full glass-input opacity-50 cursor-not-allowed rounded-2xl px-4 py-2.5 text-xs text-white/60"

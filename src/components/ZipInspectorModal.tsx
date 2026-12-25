@@ -158,7 +158,7 @@ export const ZipInspectorModal: React.FC<ZipInspectorModalProps> = ({
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-xl">
+    <div role="dialog" aria-modal="true" aria-label="Inspecionar projeto ZIP" className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-xl">
       <div className="relative flex max-h-[90vh] w-full max-w-3xl flex-col space-y-5 rounded-[32px] border border-amber-400/20 bg-zinc-950 p-6 text-white shadow-2xl shadow-amber-500/10">
         <div className="flex shrink-0 items-center justify-between border-b border-white/10 pb-4">
           <div className="flex min-w-0 items-center gap-3">

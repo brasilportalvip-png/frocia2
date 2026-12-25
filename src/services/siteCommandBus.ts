@@ -270,7 +270,8 @@ async function interpretRemotely(text: string): Promise<ParsedSiteCommand | null
   }
 }
 
-export async function runSiteCommand(command: ParsedSiteCommand): Promise<SiteCommandOutcome> {
+/** `quiet`: aberto por um toque no menu, sem o aviso de comando de voz cobrindo a janela. */
+export async function runSiteCommand(command: ParsedSiteCommand, options: { quiet?: boolean } = {}): Promise<SiteCommandOutcome> {
   const definition = getSiteCommand(command.id);
   const base = { commandId: command.id, source: command.source };
   if (!definition) return emit({ ...base, ok: false, message: 'Não reconheci esse comando.' });
@@ -313,7 +314,7 @@ export async function runSiteCommand(command: ParsedSiteCommand): Promise<SiteCo
       });
     }
     const result = await callHandlers(command.id, command.params, false);
-    if (result.silent) return { ...base, ...result, message: '' };
+    if (result.silent || (options.quiet && result.ok)) return { ...base, ...result, message: '' };
     return emit({ ...base, ...result });
   } catch (error) {
     return emit({ ...base, ok: false, message: `Não consegui concluir: ${error instanceof Error ? error.message : 'erro inesperado'}.` });

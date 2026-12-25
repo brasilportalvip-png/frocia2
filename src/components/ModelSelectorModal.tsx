@@ -194,7 +194,7 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
 
                   <p className="text-xs text-white/70 leading-relaxed">{model.description}</p>
 
-                  <div className="flex items-center gap-2 pt-1 text-[10px] text-white/40">
+                  <div className="flex items-center gap-2 pt-1 text-[10px] text-white/60">
                     <span className="bg-white/10 px-2 py-0.5 rounded-md text-white/70 font-mono">{model.badge}</span>
                     <span>•</span>
                     <span>Recomendado para: {model.recommendedFor}</span>

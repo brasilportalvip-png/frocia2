@@ -11,6 +11,7 @@
  * Projetos ficam salvos no Firestore (coleção forja_projects, só pelo servidor) e também
  * aparecem em "Meus projetos" da Froc.IA (coleção projects, com o HTML pronto).
  */
+import { publicErrorMessage } from '../lib/asyncErrors.js';
 import { Router, type Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -275,6 +276,14 @@ forjaRouter.post('/build/stream', requireAuth, async (req: AuthenticatedRequest,
       return;
     }
 
+    // Alteração sem nenhum arquivo aproveitável (resposta só com texto ou cortada) não é cobrada.
+    if (count === 0 && !isNew && pendingImages(mergedFiles).length === 0) {
+      await settle(false, 'nenhum arquivo alterado');
+      const cut = truncatedFiles.length ? ` A resposta veio cortada em ${[...new Set(truncatedFiles)].join(', ')}; peça a mudança em partes menores.` : '';
+      sendEvent('error', { message: `Nenhum arquivo do site foi alterado (sem créditos cobrados).${cut || ' Descreva com mais detalhes o que deve mudar.'}` });
+      return;
+    }
+
     // Fotos ultrarrealistas: começam já (em paralelo com compilação e especialistas).
     let imageJob: Promise<ForgeImagesResult | null> | null = null;
     let imageWarning = '';
@@ -406,7 +415,7 @@ function friendlyGeminiError(message: string) {
   if (/RESOURCE_EXHAUSTED|429|quota/i.test(message)) return 'O Gemini está sem cota agora. Tente de novo em alguns minutos (sem créditos cobrados).';
   if (/API key|PERMISSION_DENIED|401|403/i.test(message)) return 'A chave do Gemini foi recusada. Confira a GEMINI_API_KEY na Vercel.';
   if (/not found|404/i.test(message)) return 'O modelo configurado para o criador não existe. Confira FORJA_MODEL na Vercel.';
-  return message;
+  return publicErrorMessage(message ? new Error(message) : null, 'Não foi possível concluir a construção agora (sem créditos cobrados). Tente de novo em instantes.');
 }
 
 // ---------------------------------------------------------------- projetos salvos

@@ -23,7 +23,8 @@ import { apiClient, ApiClientError } from './services/apiClient';
 import { readSitesSync, readSitesFromIndexedDb, writeSites, mergeSitesById } from './services/siteLocalStore';
 import { CodeWorkspacePanel } from './components/CodeWorkspacePanel';
 import { streamApiEvents } from './services/sseClient';
-import { toAIAttachmentPayloads } from './services/attachmentService';
+import { readTextAttachments,
+  toAIAttachmentPayloads } from './services/attachmentService';
 import { isProjectEditRequest } from './services/projectEditIntent';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -242,7 +243,6 @@ const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversationsLoading, setConversationsLoading] = useState<boolean>(false);
   const [conversationsError, setConversationsError] = useState<string | null>(null);
-  const [messagesLoading, setMessagesLoading] = useState<boolean>(false);
 
   const [currentConversationId, setCurrentConversationId] =
   useState<string | null>(null);
@@ -306,7 +306,6 @@ const fetchConversations = async () => {
   };
 
   const loadMessagesForConversation = async (convId: string): Promise<boolean> => {
-    setMessagesLoading(true);
     try {
       const res = await apiClient<{
         messages: Array<{
@@ -317,6 +316,9 @@ const fetchConversations = async () => {
           citations?: ChatMessage['citations'];
         }>;
       }>(`/api/conversations/${convId}/messages`);
+
+      // A pessoa já abriu outra conversa: esta resposta atrasada não pode trocar a tela.
+      if (currentConversationIdRef.current !== convId) return true;
 
       if (res.messages) {
         // Registros automáticos de imagem/vídeo servem de memória para a IA; na tela viram aviso discreto.
@@ -335,9 +337,7 @@ const fetchConversations = async () => {
       return false;
     } catch (err: any) {
       console.warn(`Erro ao carregar mensagens da conversa ${convId}:`, err);
-      return false;
-    } finally {
-      setMessagesLoading(false);
+      return currentConversationIdRef.current !== convId;
     }
   };
 
@@ -579,6 +579,9 @@ const fetchConversations = async () => {
   };
 
   const handleSelectConversation = async (convId: string) => {
+    // A resposta em andamento pertence à conversa anterior.
+    if (convId !== currentConversationIdRef.current && activeRequestControllerRef.current) handleStopGeneration();
+    setErrorMsg(null);
     updateCurrentConversationId(convId);
     const activeConvKey = getPartitionedKey('frocia_active_conv', currentUser.id);
     try {
@@ -596,6 +599,7 @@ const fetchConversations = async () => {
         console.warn('Não foi possível limpar a conversa inválida localmente:', storageError);
       }
       setChatMessages([]);
+      setErrorMsg('Não foi possível abrir essa conversa agora. Ela continua no histórico; tente novamente.');
     }
   };
 
@@ -832,8 +836,7 @@ const fetchConversations = async () => {
     tone: string;
     features: string[];
   },
-  files: UploadedFile[] = [],
-  budgetApproved = false
+  files: UploadedFile[] = []
 ) => {
   if (!isAuthenticated) {
     setIsAuthOpen(true);
@@ -845,83 +848,23 @@ const fetchConversations = async () => {
 
   // Criação de site agora é no estúdio (motor Forja): escreve, compila, corrige e mostra
   // a prévia ao vivo. Os créditos são cobrados por construção e devolvidos se falhar.
-  {
-    void budgetApproved;
-    const extras = [
+  const { text: attachedText, unread } = readTextAttachments(files);
+  const extras = [
       data.category && data.category !== 'Software / Tecnologia' ? `Segmento: ${data.category}.` : '',
       data.tone ? `Tom: ${data.tone}.` : '',
-      files.length ? `(O usuário anexou ${files.length} arquivo(s) na conversa; use as informações descritas no pedido.)` : '',
+      data.colorPalette ? `Cores: ${data.colorPalette}.` : '',
+      data.features.length ? `Incluir: ${data.features.join(', ')}.` : '',
     ].filter(Boolean).join(' ');
-    setForjaLaunch({ key: Date.now(), prompt: extras ? `${data.prompt}\n\n${extras}` : data.prompt });
-    return;
+  if (unread.length > 0) {
+    setChatMessages((current) => [...current, {
+      id: `ai-${Date.now()}`,
+      sender: 'ai',
+      timestamp: Date.now(),
+      text: `O criador de sites ainda não lê este tipo de anexo: ${unread.join(', ')}. Descreva no estúdio o que deve ser aproveitado dele.`,
+    }]);
   }
-
-  if (!budgetApproved) {
-    const images=/imagem|imagens|fotograf|cinematogr/i.test(data.prompt)?2:0;
-    const video=/v[ií]deo|veo\s*3/i.test(data.prompt);
-    setCostModal({isOpen:true,opType:'Construção profissional',credits:95+images*18+(video?120:0),desc:'Limite estimado incluindo planejamento, geração, revisão e até duas correções. Mídias solicitadas estão incluídas. A publicação só é aprovada após os testes. Credenciais externas são configuradas pelo painel.',onConfirm:()=>{setCostModal(prev=>({...prev,isOpen:false}));void handleGenerateSite(data,files,true);}});
-    return;
-  }
-
-  activeRequestControllerRef.current?.abort();
-
-  const requestController =
-    new AbortController();
-
-  activeRequestControllerRef.current =
-    requestController;
-
-  setIsGenerating(true);
-  setErrorMsg(null);
-
-  try {
-    const attachments = toAIAttachmentPayloads(files);
-    const saved = await apiClient<{project:GeneratedSite}>('/api/projects', {method:'POST',signal:requestController.signal,body:JSON.stringify({...data,title:'Novo projeto em construção',description:data.prompt.slice(0,1000),html:'<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Construção em andamento</title></head><body><h1>Seu projeto está em construção</h1><p>Acompanhe as etapas no painel de entrega.</p></body></html>'})});
-    const result=await apiClient<any>('/api/professional-factory/projects/'+encodeURIComponent(saved.project.id)+'/builds',{method:'POST',signal:requestController.signal,body:JSON.stringify({brief:{...data,autoPublish:true,media:{images:/imagem|imagens|fotograf|cinematogr/i.test(data.prompt)?2:0,video:/v[ií]deo|veo\s*3/i.test(data.prompt)}},idempotencyKey:crypto.randomUUID(),attachments})});
-    setFactoryDispatchNotice(result?.dispatch && result.dispatch.success === false ? String(result.dispatch.message || '') : null);
-    setBackgroundBuildStatus(null);
-    const project={...saved.project,professionalBuildId:result.build.id};
-    setActiveSite(project);saveSitesToStorage([project,...savedSites]);setProfessionalBuildId(result.build.id);
-    setChatMessages([{id:'factory-'+Date.now(),sender:'ai',timestamp:Date.now(),text:'Iniciei a construção completa do seu projeto. Os especialistas planejam, depois eu escrevo o código em partes, reviso, testo e publico. Assim que o código ficar pronto, a prévia aparece aqui no editor.\n\nEnquanto isso, pode conversar comigo: eu acompanho a construção em tempo real (etapa, arquivos, erros e variáveis) e posso explicar ou alterar qualquer parte. Se faltarem credenciais ou dados do negócio, você preenche no botão "Variáveis e agentes", sem editar código.'}]);
-  } catch (error: any) {
-    if (
-      error?.code ===
-      'request_aborted'
-    ) {
-      setErrorMsg(null);
-      return;
-    }
-
-    console.error(error);
-
-    setErrorMsg(
-      error?.message ||
-      'Erro ao gerar o projeto. Tente novamente.'
-    );
-  } finally {
-    if (
-      activeRequestControllerRef.current ===
-      requestController
-    ) {
-      activeRequestControllerRef.current =
-        null;
-
-      setIsGenerating(false);
-    }
-  }
+  setForjaLaunch({ key: Date.now(), prompt: [data.prompt, extras, attachedText].filter(Boolean).join('\n\n') });
 };
-
-
-
-
-
-
-
-
-
-
-
-
 
   /**
    * Edições vão para o código-fonte (e entram no "Baixar projeto") quando o projeto veio do
@@ -1462,6 +1405,7 @@ const handleGeneralChat = async (
       let executionId = '';
       let consumedCredits = 0;
       let streamError: Error | null = null;
+      let streamFinished = false;
 
       setChatMessages((current) => [
         ...current,
@@ -1505,6 +1449,7 @@ const handleGeneralChat = async (
             );
           }
           if (event === 'completed') {
+            streamFinished = true;
             consumedCredits = Number(payload?.consumedCredits || 0);
           }
           if (event === 'error' || event === 'cancelled') {
@@ -1516,6 +1461,13 @@ const handleGeneralChat = async (
       });
 
       if (streamError) throw streamError;
+      // Conexão cortada no meio: nunca mostra um texto incompleto como se fosse a resposta final.
+      if (!streamFinished) {
+        if (!streamedText.trim()) {
+          throw new Error('A conexão caiu antes da resposta chegar. Tente enviar de novo.');
+        }
+        streamedText = `${streamedText.trimEnd()}\n\n_A conexão caiu e esta resposta pode estar incompleta. Peça "continue" para eu terminar._`;
+      }
 
       result = {
         text: streamedText || 'A IA não retornou conteúdo.',
@@ -1591,7 +1543,8 @@ const handleGeneralChat = async (
     setErrorMsg(message);
 
     setChatMessages((current) => [
-      ...current,
+      // O balão vazio da resposta que falhou não fica sobrando na conversa.
+      ...current.filter((item) => !(item.sender === 'ai' && item.id.startsWith('ai-stream-') && !item.text.trim())),
       {
         id: `ai-error-${Date.now()}`,
         sender: 'ai',
@@ -1625,7 +1578,19 @@ const handleGeneralChat = async (
 
 
 
+  /** Projeto novo começa em conversa nova: sem isto, as mensagens iam para a conversa anterior. */
+  const leaveCurrentConversation = () => {
+    if (activeRequestControllerRef.current) handleStopGeneration();
+    updateCurrentConversationId(null);
+    try {
+      localStorage.removeItem(getPartitionedKey('frocia_active_conv', currentUser.id));
+    } catch {
+      // Sem armazenamento local a conversa já foi encerrada na memória.
+    }
+  };
+
   const handleSelectTemplate = (template: SiteTemplate) => {
+    leaveCurrentConversation();
 
 
 
@@ -1667,6 +1632,7 @@ const handleGeneralChat = async (
   };
 
   const handleNewSite = () => {
+    leaveCurrentConversation();
     setActiveSite(null);
     setProfessionalBuildId(null);
     setChatMessages([]);
@@ -2117,13 +2083,10 @@ const handleGeneralChat = async (
       {
         prompt: text,
         category: 'Software / Tecnologia',
-        colorPalette: 'Cyber Purple & Gold',
+        // No chat o pedido manda: cores e recursos padrão mudariam o que a pessoa descreveu.
+        colorPalette: '',
         tone: 'Profissional',
-        features: [
-          'Responsivo',
-          'Formulário',
-          'FAQ',
-        ],
+        features: [],
       },
       files
     );
@@ -2500,6 +2463,8 @@ const handleGeneralChat = async (
             onClearLocalProjects={handleClearLocalProjects}
             onToggleFavorite={handleToggleFavorite}
             user={currentUser}
+            isAuthenticated={isAuthenticated}
+            onRequireAuth={() => setIsAuthOpen(true)}
             onNavigateToPricing={() => setNavMode('pricing')}
             onRefreshProfile={refreshProfile}
             onLogout={logout}
@@ -2511,6 +2476,8 @@ const handleGeneralChat = async (
           {navMode === 'pricing' && (
             <PricingPage
               user={currentUser}
+              isAuthenticated={isAuthenticated}
+              onRequireAuth={() => setIsAuthOpen(true)}
               onRefreshProfile={refreshProfile}
             />
           )}

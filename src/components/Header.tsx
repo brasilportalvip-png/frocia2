@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Code2,
   Columns,
@@ -369,6 +370,7 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               type="button"
               onClick={onExport}
+              aria-label="Exportar projeto"
               className="froc-gold-button flex items-center gap-1.5 rounded-xl px-3 py-2 text-[10px] font-black"
             >
               <Download className="h-3.5 w-3.5 text-black" />
@@ -440,12 +442,15 @@ export const Header: React.FC<HeaderProps> = ({
       />
 
       {/* Model Selector Modal */}
+      {createPortal(
       <ModelSelectorModal
         isOpen={isModelModalOpen}
         onClose={() => setIsModelModalOpen(false)}
         selectedModel={selectedModel}
         onSelectModel={setSelectedModel}
-      />
+      />,
+        document.body
+      )}
 
       <MemoryManagerModal
         isOpen={isMemoryManagerOpen}

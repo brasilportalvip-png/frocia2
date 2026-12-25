@@ -453,6 +453,7 @@ function mapFirebaseError(
       return 'A senha deve conter no mínimo 6 caracteres.';
 
     case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
       return 'O login com Google foi cancelado.';
 
     case 'auth/popup-blocked':
@@ -461,13 +462,24 @@ function mapFirebaseError(
     case 'auth/network-request-failed':
       return 'Falha de conexão com o serviço de autenticação.';
 
+    case 'auth/missing-password':
+      return 'Informe sua senha.';
+
+    case 'auth/account-exists-with-different-credential':
+      return 'Este e-mail já usa outra forma de entrar. Entre com e-mail e senha.';
+
+    case 'auth/unauthorized-domain':
+    case 'auth/operation-not-allowed':
+      return 'Esta forma de entrar não está liberada neste endereço. Use e-mail e senha.';
+
     case 'auth/too-many-requests':
       return 'Muitas tentativas. Aguarde alguns minutos e tente novamente.';
 
     default:
+      // Mensagens internas do Firebase vêm em inglês e não ajudam a pessoa.
       return (
-        firebaseError?.message ||
-        'Ocorreu um erro na autenticação.'
+        (!firebaseError?.code?.startsWith('auth/') && firebaseError?.message) ||
+        'Não foi possível entrar agora. Tente novamente em instantes.'
       );
   }
 }

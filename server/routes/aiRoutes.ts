@@ -1,3 +1,4 @@
+import { publicErrorMessage } from '../lib/asyncErrors.js';
 ﻿import { Router } from 'express';
 import { requireAuth } from '../middlewares/requireAuth.js';
 import { AuthenticatedRequest } from '../types.js';
@@ -5,7 +6,8 @@ import { AIExecutionService } from '../ai/aiExecutionService.js';
 import { SelfSiteOwnerService } from '../selfEvolution/selfSiteOwnerService.js';
 import { SelfSiteChatControlService } from '../ai/selfSiteChatControlService.js';
 import { ExternalAuditChatService } from '../externalAudit/externalAuditChatService.js';
-import { GeminiProvider } from '../ai/providers/geminiProvider.js';
+import { GeminiProvider,
+  GeminiProviderError } from '../ai/providers/geminiProvider.js';
 import { ContextBuilder, ContextLimitExceededError } from '../ai/contextBuilder.js';
 import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from '../lib/firebaseAdmin.js';
@@ -1034,6 +1036,14 @@ recentMessages:
         }
       }
 
+      if (!fullOutput.trim()) {
+        // Sem texto não há resposta para cobrar: o tratador abaixo devolve os créditos.
+        throw new GeminiProviderError(
+          'gemini_empty_response',
+          'A IA não devolveu texto desta vez. Nenhum crédito foi cobrado; tente novamente ou reescreva o pedido.'
+        );
+      }
+
       const resolvedCitationPayload =
         await CitationUrlResolver.resolve({
           text: fullOutput,
@@ -1171,7 +1181,8 @@ recentMessages:
           fullOutput
         );
 
-      const consumedCredits =
+      // O valor mostrado e registrado é exatamente o cobrado (nunca acima da reserva).
+      const consumedCredits = Math.min(
         CostService.calculateCreditCost(
           route.selectedModel,
           inputTokens,
@@ -1179,16 +1190,15 @@ recentMessages:
           plan.tools.length > 0,
           enableSearchGrounding,
           executionMode
-        );
+        ),
+        route.estimatedCredits
+      );
 
        await CreditWalletService.confirmConsumption(
         {
           userId: uid,
           reservationId,
-          amountConsumed: Math.min(
-            consumedCredits,
-            route.estimatedCredits
-          ),
+          amountConsumed: consumedCredits,
                     operation:
             `Streaming IA (${mode} -> ${executionMode})`,
           idempotencyKey:
@@ -1447,7 +1457,7 @@ recentMessages:
                 : 'stream_failed',
             message: wasCancelled
               ? 'Execução cancelada pelo usuário.'
-              : message
+              : publicErrorMessage(streamError, 'Não foi possível concluir a resposta agora. Nenhum crédito foi cobrado; tente novamente.')
           }
         );
 
