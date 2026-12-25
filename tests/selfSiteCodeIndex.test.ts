@@ -12,6 +12,7 @@ import {
 } from '../server/selfSite/codeIndex';
 import { requestsSiteVerification, SelfSiteCodeIntelligence, wantsSiteHealth } from '../server/selfSite/selfSiteCodeIntelligence';
 import { GithubAutomationService } from '../server/selfEvolution/githubAutomationService';
+import { requestsOwnSiteAction, isOwnSiteRequest } from '../server/selfEvolution/selfSiteOwnerService';
 
 const SHA = 'c'.repeat(40);
 
@@ -189,6 +190,13 @@ describe('quando o chat do admin usa o código do site', () => {
     expect(requestsSiteVerification('não rode os testes agora')).toBe(false);
     expect(wantsSiteHealth('tem algum erro no site hoje?')).toBe(true);
     expect(wantsSiteHealth('explique a função de saldo')).toBe(false);
+  });
+
+  it('reconhece ordens diretas de arrumar/consertar o proprio site', () => {
+    const recent = [{ role: 'user', content: 'o meu site esta com problema' }];
+    expect(isOwnSiteRequest('quero que voce arrume', recent)).toBe(true);
+    expect(requestsOwnSiteAction('quero que voce arrume', recent)).toBe(true);
+    expect(requestsOwnSiteAction('quero que voce arrume o meu site')).toBe(true);
   });
 });
 
