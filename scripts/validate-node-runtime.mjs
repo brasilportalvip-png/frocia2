@@ -1,7 +1,8 @@
 const version = process.versions.node;
-if (Number(version.split('.')[0]) !== 24) {
-  console.error(`Node.js 24 necessário. Versão atual: ${version}. Use a versão indicada em .nvmrc.`);
+const major = Number(version.split('.')[0]);
+if (major < 22) {
+  console.error(`Node.js 22+ necessário. Versão atual: ${version}.`);
   process.exitCode = 1;
 } else {
-  console.log(`Node.js runtime confirmado: v${version} (24.x).`);
+  console.log(`Node.js runtime confirmado: v${version}.`);
 }

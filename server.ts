@@ -153,9 +153,10 @@ export async function createApp() {
           objectSrc: ["'none'"],
           baseUri: ["'self'"],
           formAction: ["'self'"],
-          frameAncestors: ["'self'"],
+          frameAncestors: isProd ? ["'self'"] : ["'self'", 'https://aistudio.google.com', 'https://*.google.com'],
         },
       },
+      frameguard: isProd ? undefined : false,
       crossOriginEmbedderPolicy: false,
     })
   );
@@ -1463,11 +1464,10 @@ try {
 
     // Frontend local. Na Vercel, esta aplicação atende somente as rotas /api.
     if (
-  process.env.NODE_ENV !== 'production' &&
-  process.env.NODE_ENV !== 'test' &&
-  process.env.DISABLE_HMR !== 'true' &&
-  !process.env.VERCEL
-) {
+      process.env.NODE_ENV !== 'production' &&
+      process.env.NODE_ENV !== 'test' &&
+      !process.env.VERCEL
+    ) {
     const require = createRequire(import.meta.url);
     const vitePackageName = ['vi', 'te'].join('');
     const { createServer: createViteServer } = require(
