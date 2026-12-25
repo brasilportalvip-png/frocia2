@@ -158,7 +158,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({ user, onRefreshProfile
       <div className="max-w-7xl mx-auto space-y-12">
         {/* Header */}
         <div className="text-center max-w-3xl mx-auto space-y-3">
-          <span className="text-xs font-bold text-amber-400 uppercase tracking-widest bg-amber-500/10 px-4 py-1.5 rounded-full border border-amber-500/20">
+          <span className="inline-block text-xs font-bold text-amber-400 uppercase tracking-widest bg-amber-500/10 px-4 py-1.5 rounded-full border border-amber-500/20">
             Mercado Pago & Pix Real em Produção
           </span>
           <h1 className="text-3xl sm:text-5xl font-black text-white">

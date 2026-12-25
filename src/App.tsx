@@ -2545,6 +2545,54 @@ const handleGeneralChat = async (
         </Suspense>
         </ErrorBoundary>
 
+        {/* No celular o menu lateral abre em qualquer tela; no computador, só no estúdio. */}
+        <div className={navMode === 'studio' ? 'contents' : 'contents lg:hidden'}>
+          <Sidebar
+            onGenerateSite={(...args) => {
+              setNavMode('studio');
+              return handleGenerateSite(...args);
+            }}
+            onRefineSite={handleRefineSite}
+            onSelectTemplate={(template) => {
+              setNavMode('studio');
+              handleSelectTemplate(template);
+            }}
+            onLoadSavedSite={(site) => {
+              setNavMode('studio');
+              openSavedSite(site);
+            }}
+            onNewChat={() => {
+              setNavMode('studio');
+              handleNewChat();
+              setIsMobileSidebarOpen(false);
+            }}
+            isGenerating={isGenerating}
+            isRefining={isRefining}
+            savedSites={savedSites}
+            activeSite={activeSite}
+            chatMessages={chatMessages}
+            conversations={conversations}
+            currentConversationId={currentConversationId}
+            onSelectConversation={(conversationId) => {
+              setNavMode('studio');
+              return handleSelectConversation(conversationId);
+            }}
+            onDeleteConversation={handleDeleteConversation}
+            conversationsLoading={conversationsLoading}
+            conversationsError={conversationsError}
+            onRetryConversations={fetchConversations}
+            errorMsg={errorMsg}
+            isOpenMobile={isMobileSidebarOpen}
+            onCloseMobile={() => setIsMobileSidebarOpen(false)}
+            onOpenMobile={() => setIsMobileSidebarOpen(true)}
+            onNavigate={(mode) => {
+              setNavMode(mode);
+              setIsMobileSidebarOpen(false);
+            }}
+            isAdmin={isAdmin}
+          />
+        </div>
+
         {/* O estúdio fica montado (oculto) nas outras telas para a escuta de voz
             continuar ativa e a IA poder comandar o site inteiro de qualquer página. */}
         {(
@@ -2552,39 +2600,6 @@ const handleGeneralChat = async (
             aria-hidden={navMode !== 'studio'}
             className={`${navMode === 'studio' ? 'flex' : 'hidden'} flex-1 flex-col lg:flex-row w-full h-full overflow-hidden relative`}
           >
-            {/* Left Collapsible Sidebar */}
-            <Sidebar
-              onGenerateSite={handleGenerateSite}
-              onRefineSite={handleRefineSite}
-              onSelectTemplate={handleSelectTemplate}
-              onLoadSavedSite={openSavedSite}
-              onNewChat={() => {
-                handleNewChat();
-                setIsMobileSidebarOpen(false);
-              }}
-              isGenerating={isGenerating}
-              isRefining={isRefining}
-              savedSites={savedSites}
-              activeSite={activeSite}
-              chatMessages={chatMessages}
-              conversations={conversations}
-              currentConversationId={currentConversationId}
-              onSelectConversation={handleSelectConversation}
-              onDeleteConversation={handleDeleteConversation}
-              conversationsLoading={conversationsLoading}
-              conversationsError={conversationsError}
-              onRetryConversations={fetchConversations}
-              errorMsg={errorMsg}
-              isOpenMobile={isMobileSidebarOpen}
-              onCloseMobile={() => setIsMobileSidebarOpen(false)}
-              onOpenMobile={() => setIsMobileSidebarOpen(true)}
-              onNavigate={(mode) => {
-                setNavMode(mode);
-                setIsMobileSidebarOpen(false);
-              }}
-              isAdmin={isAdmin}
-            />
-
             {activeSite && (
               <div role="tablist" aria-label="Painéis do estúdio" className="lg:hidden flex shrink-0 border-b border-white/10 bg-slate-900">
                 {([['chat', 'Chat'], ['preview', 'Prévia'], ['code', 'Código']] as const).map(([pane, label]) => (
