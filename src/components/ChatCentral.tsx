@@ -764,7 +764,8 @@ export const ChatCentral: React.FC<
     const scroll = chatScrollRef.current;
     if (scroll) {
       scroll.scrollTo({
-        top: scroll.scrollHeight,
+        // Sem mensagens, a tela inicial abre no topo.
+        top: messages.length === 0 ? 0 : scroll.scrollHeight,
         behavior: 'smooth',
       });
     }
@@ -1570,10 +1571,10 @@ await onSendMessage(
         className="froc-ambient-light -right-32 top-10"
       />
 
-      <header className="relative z-20 flex h-16 shrink-0 items-center justify-between border-b border-white/[0.065] bg-black/45 px-4 backdrop-blur-xl md:px-6">
+      <header className="relative z-20 flex h-16 shrink-0 items-center justify-between gap-2 border-b border-white/[0.065] bg-black/45 px-4 backdrop-blur-xl md:px-6">
         <div
           ref={modeMenuRef}
-          className="relative"
+          className="relative min-w-0"
         >
           {/* Uma Froc só: não existe escolha de modo. Ela decide sozinha o que fazer. */}
           <div
@@ -1585,7 +1586,7 @@ await onSendMessage(
           </div>
         </div>
 
-        <div className="flex items-center gap-2 rounded-full border border-white/8 bg-white/[0.035] px-3 py-1.5">
+        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-white/8 bg-white/[0.035] px-3 py-1.5">
           <Zap className="h-3.5 w-3.5 fill-amber-300 text-amber-300" />
           <span className="text-[10px] font-bold text-white/72 sm:text-xs">
             {user.creditsRemaining} créditos
