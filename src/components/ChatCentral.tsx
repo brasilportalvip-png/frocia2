@@ -1715,7 +1715,9 @@ await onSendMessage(
                                   <a href={href} target="_blank" rel="noopener noreferrer">
                                     {children}
                                   </a>
-                                )
+                                ),
+                                // Código largo rola para o lado também pelo teclado.
+                                pre: ({ children }) => <pre tabIndex={0}>{children}</pre>
                               }}
                             >
                               {message.text}

@@ -6,7 +6,7 @@ import { onSiteCommandOutcome, type SiteCommandOutcome } from '../services/siteC
 export const SiteCommandToast: React.FC = () => {
   const [outcome, setOutcome] = useState<SiteCommandOutcome | null>(null);
 
-  useEffect(() => onSiteCommandOutcome(setOutcome), []);
+  useEffect(() => onSiteCommandOutcome((next) => setOutcome(next.hasWindow ? null : next)), []);
 
   useEffect(() => {
     if (!outcome || outcome.details || outcome.needsConfirmation) return;

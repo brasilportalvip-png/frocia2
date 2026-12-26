@@ -23,8 +23,7 @@ import { apiClient, ApiClientError } from './services/apiClient';
 import { readSitesSync, readSitesFromIndexedDb, writeSites, mergeSitesById } from './services/siteLocalStore';
 import { CodeWorkspacePanel } from './components/CodeWorkspacePanel';
 import { streamApiEvents } from './services/sseClient';
-import { readTextAttachments,
-  toAIAttachmentPayloads } from './services/attachmentService';
+import { toAIAttachmentPayloads } from './services/attachmentService';
 import { isProjectEditRequest } from './services/projectEditIntent';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -196,7 +195,7 @@ export default function App() {
   const [isProjectConfigurationOpen, setIsProjectConfigurationOpen] = useState(false);
   const [activeSite, setActiveSite] = useState<GeneratedSite | null>(null);
   // Estúdio de criação aberto (pedido novo ou projeto salvo).
-  const [forjaLaunch, setForjaLaunch] = useState<{ key: number; prompt?: string; projectId?: string } | null>(null);
+  const [forjaLaunch, setForjaLaunch] = useState<{ key: number; prompt?: string; projectId?: string; files?: UploadedFile[] } | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -848,22 +847,13 @@ const fetchConversations = async () => {
 
   // Criação de site agora é no estúdio (motor Forja): escreve, compila, corrige e mostra
   // a prévia ao vivo. Os créditos são cobrados por construção e devolvidos se falhar.
-  const { text: attachedText, unread } = readTextAttachments(files);
   const extras = [
       data.category && data.category !== 'Software / Tecnologia' ? `Segmento: ${data.category}.` : '',
       data.tone ? `Tom: ${data.tone}.` : '',
       data.colorPalette ? `Cores: ${data.colorPalette}.` : '',
       data.features.length ? `Incluir: ${data.features.join(', ')}.` : '',
     ].filter(Boolean).join(' ');
-  if (unread.length > 0) {
-    setChatMessages((current) => [...current, {
-      id: `ai-${Date.now()}`,
-      sender: 'ai',
-      timestamp: Date.now(),
-      text: `O criador de sites ainda não lê este tipo de anexo: ${unread.join(', ')}. Descreva no estúdio o que deve ser aproveitado dele.`,
-    }]);
-  }
-  setForjaLaunch({ key: Date.now(), prompt: [data.prompt, extras, attachedText].filter(Boolean).join('\n\n') });
+  setForjaLaunch({ key: Date.now(), prompt: [data.prompt, extras].filter(Boolean).join('\n\n'), files });
 };
 
   /**
@@ -1998,6 +1988,7 @@ const handleGeneralChat = async (
     const credits = costModal.credits;
     return requestSiteConfirmation({
       key: `cost-${costModal.opType}-${Date.now()}`,
+      hasWindow: true,
       summary: `${costModal.opType.toLowerCase()} por ${credits} créditos`,
       spoken: `Isso usa ${credits} créditos para ${costModal.opType.toLowerCase()}. Diga confirmar ou cancelar.`,
       onConfirm: () => {
@@ -2774,6 +2765,7 @@ const handleGeneralChat = async (
           <ForjaStudio
             key={forjaLaunch.key}
             initialPrompt={forjaLaunch.prompt}
+            initialFiles={forjaLaunch.files}
             openProjectId={forjaLaunch.projectId}
             onClose={() => setForjaLaunch(null)}
             onProjectSaved={({ id, name, standaloneHtml, productionUrl }) => {

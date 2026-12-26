@@ -507,6 +507,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = () => {
                 <label className="block text-xs font-semibold text-white/70 mb-2">Quantidade de Créditos</label>
                 <input
                   type="number"
+                  aria-label="Quantidade de créditos"
                   min="1"
                   max="10000"
                   value={grantAmount}

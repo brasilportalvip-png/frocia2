@@ -339,7 +339,7 @@ export const MemoryManagerModal: React.FC<
               <h2 id="memory-manager-title" className="text-base font-extrabold">
                 Memórias da Froc.IA
               </h2>
-              <p className="text-xs text-white/45">
+              <p className="text-xs text-white/60">
                 Você controla exatamente o que pode entrar no contexto.
               </p>
             </div>
@@ -362,7 +362,7 @@ export const MemoryManagerModal: React.FC<
             </div>
 
             <div className="mb-3 grid grid-cols-2 gap-2">
-              <label className="text-[11px] font-bold uppercase tracking-wider text-white/45">
+              <label className="text-[11px] font-bold uppercase tracking-wider text-white/60">
                 Escopo
                 <select
                   value={scope}
@@ -374,7 +374,7 @@ export const MemoryManagerModal: React.FC<
                   <option value="organization">Empresa</option>
                 </select>
               </label>
-              <label className="text-[11px] font-bold uppercase tracking-wider text-white/45">
+              <label className="text-[11px] font-bold uppercase tracking-wider text-white/60">
                 Retenção
                 <select
                   value={retentionDays}
@@ -390,7 +390,7 @@ export const MemoryManagerModal: React.FC<
               </label>
             </div>
 
-            <label className="mb-3 block text-[11px] font-bold uppercase tracking-wider text-white/45">
+            <label className="mb-3 block text-[11px] font-bold uppercase tracking-wider text-white/60">
               Finalidade
               <select
                 value={purpose}
@@ -404,7 +404,7 @@ export const MemoryManagerModal: React.FC<
               </select>
             </label>
 
-            <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">
+            <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/60">
               Categoria
             </label>
             <input
@@ -415,7 +415,7 @@ export const MemoryManagerModal: React.FC<
               placeholder="Ex.: preferência, perfil, projeto"
             />
 
-            <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">
+            <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/60">
               Informação
             </label>
             <textarea
@@ -426,7 +426,7 @@ export const MemoryManagerModal: React.FC<
               className="w-full resize-none rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-sm outline-none focus:border-amber-400/50"
               placeholder="Ex.: Prefiro respostas diretas em português."
             />
-            <div className="mt-1 text-right text-[10px] text-white/30">
+            <div className="mt-1 text-right text-[10px] text-white/60">
               {content.length}/2000
             </div>
 
@@ -481,7 +481,7 @@ export const MemoryManagerModal: React.FC<
                     </p>
                     <p className="mt-1 text-[10px] leading-relaxed text-white/50">
                       {longTermStats
-                        ? `${longTermStats.preservedMessageCount.toLocaleString('pt-BR')} mensagens em ${longTermStats.conversationCount.toLocaleString('pt-BR')} conversas · ${longTermStats.segmentCount.toLocaleString('pt-BR')} segmentos criptografados${longTermStats.resultCapped ? ' ou mais' : ''}.`
+                        ? `${Number(longTermStats.preservedMessageCount || 0).toLocaleString('pt-BR')} mensagens em ${Number(longTermStats.conversationCount || 0).toLocaleString('pt-BR')} conversas · ${Number(longTermStats.segmentCount || 0).toLocaleString('pt-BR')} segmentos criptografados${longTermStats.resultCapped ? ' ou mais' : ''}.`
                         : 'A capacidade será calculada quando o backend estiver disponível.'}
                     </p>
                     <p className="mt-1 text-[10px] text-emerald-300/65">
@@ -541,11 +541,11 @@ export const MemoryManagerModal: React.FC<
 
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
               {isLoading && memories.length === 0 ? (
-                <div className="flex h-40 items-center justify-center text-white/45">
+                <div className="flex h-40 items-center justify-center text-white/60">
                   <Loader2 className="h-5 w-5 animate-spin" />
                 </div>
               ) : memories.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-white/10 p-8 text-center text-sm text-white/40">
+                <div className="rounded-2xl border border-dashed border-white/10 p-8 text-center text-sm text-white/60">
                   Nenhuma memória cadastrada. A Froc.IA não salva tudo automaticamente.
                 </div>
               ) : (
@@ -576,7 +576,7 @@ export const MemoryManagerModal: React.FC<
                             className={`rounded-full px-2 py-1 text-[10px] font-bold ${
                               memory.userApproved
                                 ? 'bg-emerald-400/10 text-emerald-300'
-                                : 'bg-white/8 text-white/45'
+                                : 'bg-white/8 text-white/60'
                             }`}
                           >
                             {memory.userApproved ? 'Aprovada' : 'Pausada'}

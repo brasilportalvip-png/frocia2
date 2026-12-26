@@ -5,8 +5,10 @@ import {
   CheckCircle2,
   FileCode2,
   Loader2,
+  Paperclip,
   Square,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   BuildMode,
@@ -14,6 +16,8 @@ import type {
   DesignPreset,
   RuntimeErrorEvent,
 } from '../types';
+import { ATTACHMENT_ACCEPT } from '../../services/attachmentService';
+import type { UploadedFile } from '../../types';
 import { STARTER_BLUEPRINTS } from '../utils/starterTemplates';
 
 interface ChatArchitectProps {
@@ -22,6 +26,10 @@ interface ChatArchitectProps {
   onChangePrompt: (val: string) => void;
   onSubmitPrompt: (overridePrompt?: string) => void;
   onStopStreaming: () => void;
+  attachments: UploadedFile[];
+  attachmentError: string | null;
+  onAddFiles: (files: File[]) => void;
+  onRemoveAttachment: (id: string) => void;
   isGenerating: boolean;
   buildMode: BuildMode;
   onChangeBuildMode: (mode: BuildMode) => void;
@@ -48,6 +56,10 @@ export const ChatArchitect: React.FC<ChatArchitectProps> = ({
   onChangePrompt,
   onSubmitPrompt,
   onStopStreaming,
+  attachments,
+  attachmentError,
+  onAddFiles,
+  onRemoveAttachment,
   isGenerating,
   buildMode,
   onChangeBuildMode,
@@ -61,6 +73,8 @@ export const ChatArchitect: React.FC<ChatArchitectProps> = ({
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const canSubmit = Boolean(promptInput.trim()) || attachments.length > 0;
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -71,7 +85,7 @@ export const ChatArchitect: React.FC<ChatArchitectProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!isGenerating && promptInput.trim()) {
+      if (!isGenerating && canSubmit) {
         onSubmitPrompt();
       }
     }
@@ -292,8 +306,46 @@ export const ChatArchitect: React.FC<ChatArchitectProps> = ({
             className="w-full resize-none bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none leading-relaxed"
           />
 
-          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+          {attachments.length > 0 && (
+            <ul aria-label="Arquivos anexados" className="flex flex-wrap gap-1.5">
+              {attachments.map((file) => (
+                <li key={file.id} className="flex max-w-full items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 py-1 pl-1.5 text-xs text-slate-700 dark:text-slate-200">
+                  {file.dataUrl ? <img src={file.dataUrl} alt="" className="h-6 w-6 rounded object-cover" /> : <Paperclip className="h-3.5 w-3.5 shrink-0" />}
+                  <span className="max-w-[160px] truncate">{file.name}</span>
+                  <button type="button" onClick={() => onRemoveAttachment(file.id)} aria-label={`Remover ${file.name}`} className="px-1.5 py-1 text-slate-500 dark:text-slate-400 hover:text-red-500">
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {attachmentError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{attachmentError}</p>}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept={ATTACHMENT_ACCEPT.all}
+            className="hidden"
+            aria-label="Escolher arquivos"
+            onChange={(event) => {
+              const files = Array.from(event.target.files || []) as File[];
+              event.target.value = '';
+              if (files.length > 0) onAddFiles(files);
+            }}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/80">
             <div className="flex items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Anexar logo, fotos, PDF ou documentos"
+                title="Anexar logo, fotos, PDF ou documentos"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-200/80 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-40"
+              >
+                <Paperclip className="h-4 w-4" />
+              </button>
               {/* Build Depth Mode */}
               <div className="flex items-center p-0.5 rounded-md bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shrink-0">
                 <button
@@ -348,7 +400,7 @@ export const ChatArchitect: React.FC<ChatArchitectProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={!promptInput.trim()}
+                disabled={!canSubmit}
                 onClick={() => onSubmitPrompt()}
                 aria-label="Construir site"
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 disabled:pointer-events-none text-white text-xs font-semibold transition-colors shrink-0"

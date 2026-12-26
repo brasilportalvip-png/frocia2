@@ -23,7 +23,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   render() {
     if (!this.state.hasError) return this.props.children;
     return (
-      <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center text-white">
+      <div role="alert" className="flex min-h-[60dvh] flex-1 flex-col items-center justify-center gap-4 p-8 text-center text-white">
         <p className="max-w-sm text-sm text-white/80">
           Não foi possível carregar esta tela. Isso costuma acontecer logo depois de uma atualização do site.
         </p>

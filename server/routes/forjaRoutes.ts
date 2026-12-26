@@ -18,6 +18,8 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { requireAuth } from '../middlewares/requireAuth.js';
 import type { AuthenticatedRequest } from '../types.js';
 import { adminDb, getMediaStorageBucket, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
+import { buildForjaAttachmentParts } from '../forja/attachments.js';
+import { InvalidAIAttachmentError, validateAIAttachments, type ValidatedAIAttachment } from '../validators/aiAttachmentValidators.js';
 import { firebaseImageStore, forgeSiteImages, pendingImages, type ForgeImagesResult } from '../forja/imageForge.js';
 import { IMAGE_LOCK_PATH, parseSiteManifest, SYSTEM_FILES } from '../forja/siteKit.js';
 import { env } from '../config/env.js';
@@ -59,7 +61,7 @@ export const forjaRouter = Router();
 const COLLECTION = 'forja_projects';
 const PRESETS: DesignPreset[] = ['auto', 'editorial-light', 'corporate-dark', 'commerce-minimal'];
 
-type Contents = Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+type Contents = Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }>;
 
 function geminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -111,6 +113,14 @@ forjaRouter.post('/build/stream', requireAuth, async (req: AuthenticatedRequest,
   // Nunca corta o pedido em silêncio (dados do fim do texto se perderiam): avisa e não cobra nada.
   if (prompt.length > FORJA_LIMITS.promptChars) {
     return sendError(res, 413, 'prompt_too_long', `Seu pedido tem ${prompt.length.toLocaleString('pt-BR')} caracteres; o máximo é ${FORJA_LIMITS.promptChars.toLocaleString('pt-BR')}. Envie em duas partes: primeiro crie o site e depois peça "adicione estes itens: ...".`);
+  }
+
+  let attachments: ValidatedAIAttachment[];
+  try {
+    attachments = validateAIAttachments(req.body?.attachments);
+  } catch (error) {
+    if (!(error instanceof InvalidAIAttachmentError)) throw error;
+    return sendError(res, 400, 'invalid_ai_attachments', error.issues[0]);
   }
 
   const current = sanitizeForjaFiles(req.body?.currentFiles);
@@ -265,7 +275,20 @@ forjaRouter.post('/build/stream', requireAuth, async (req: AuthenticatedRequest,
 
     sendEvent('phase', { phase: 'planning', label: isNew ? 'Planejando arquitetura modular e experiência do usuário' : 'Analisando projeto atual e planejando alterações' });
 
-    const count = await streamTurn(buildUserContents({ prompt, history, currentFiles }), buildMode === 'quick' ? 'LOW' : 'HIGH', false);
+    const contents: Contents = buildUserContents({ prompt, history, currentFiles });
+    if (attachments.length > 0) {
+      sendEvent('phase', { phase: 'planning', label: `Lendo ${attachments.length} arquivo(s) anexado(s)` });
+      const attached = await buildForjaAttachmentParts(attachments, {
+        ownerId: uid,
+        openStore: async () => firebaseImageStore(await getMediaStorageBucket()),
+      });
+      contents[contents.length - 1].parts.unshift(...attached.parts);
+      if (attached.withoutLink.length > 0) {
+        sendEvent('summary_delta', { text: `Li ${attached.withoutLink.join(', ')}, mas não consegui guardar a imagem para mostrá-la no site.\n\n` });
+      }
+    }
+
+    const count = await streamTurn(contents, buildMode === 'quick' ? 'LOW' : 'HIGH', false);
     if (closed) {
       await settle(false, 'construção interrompida');
       return;

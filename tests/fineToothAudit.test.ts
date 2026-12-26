@@ -5,8 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiErrorHandler, publicErrorMessage } from '../server/lib/asyncErrors.js';
 import { adminDb } from '../server/lib/firebaseAdmin.js';
 import { CreditWalletService } from '../server/services/creditWalletService.js';
-import { readTextAttachments } from '../src/services/attachmentService';
-import type { UploadedFile } from '../src/types';
+import { buildForjaAttachmentParts } from '../server/forja/attachments.js';
 
 describe('Falha em rota async nunca deixa a tela esperando', () => {
   const app = express();
@@ -91,12 +90,30 @@ describe('Regras do site publicado', () => {
     expect(rule('script-src')).toContain('https://apis.google.com');
     expect(rule('frame-src')).toContain('https://*.firebaseapp.com');
   });
+});
 
-  it('anexos de texto chegam ao criador de sites; os demais são avisados', () => {
-    const file = (name: string, mime: string, content: string) =>
-      ({ name, mime, contentBase64: Buffer.from(content).toString('base64') }) as unknown as UploadedFile;
-    const result = readTextAttachments([file('cardapio.txt', 'text/plain', 'Pão de queijo R$ 5'), file('logo.png', 'image/png', 'x')]);
-    expect(result.text).toContain('Pão de queijo R$ 5');
-    expect(result.unread).toEqual(['logo.png']);
+describe('O criador de sites lê o que a pessoa anexa', () => {
+  const item = (name: string, mimeType: string, content: string) =>
+    ({ type: 'document', name, mimeType, data: Buffer.from(content).toString('base64') }) as any;
+  const files = [item('cardapio.pdf', 'application/pdf', '%PDF-1.4'), item('logo.png', 'image/png', 'png'), item('precos.txt', 'text/plain', 'Pão de queijo R$ 5')];
+
+  it('envia PDF e imagem como mídia, texto como texto, e dá um link à logo', async () => {
+    const save = vi.fn(async (_path: string, _bytes: Buffer, _mime: string) => 'https://imagens.exemplo/logo.png');
+    const { parts, withoutLink } = await buildForjaAttachmentParts(files, { ownerId: 'u1', openStore: async () => ({ save }) });
+    const media = parts.map((part: any) => part.inlineData?.mimeType).filter(Boolean);
+    const text = parts.map((part: any) => part.text || '').join('\n');
+    expect(media).toEqual(['application/pdf', 'image/png']);
+    expect(text).toContain('Pão de queijo R$ 5');
+    expect(text).toContain('logo.png: https://imagens.exemplo/logo.png');
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0]).toMatch(/^forja\/u1\/anexos\/[a-f0-9]{32}\.png$/);
+    expect(withoutLink).toEqual([]);
+  });
+
+  it('continua lendo a imagem quando o armazenamento falha, e avisa', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { parts, withoutLink } = await buildForjaAttachmentParts(files, { ownerId: 'u1', openStore: async () => { throw new Error('sem bucket'); } });
+    expect(parts.some((part: any) => part.inlineData?.mimeType === 'image/png')).toBe(true);
+    expect(withoutLink).toEqual(['logo.png']);
   });
 });

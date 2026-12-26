@@ -28,6 +28,8 @@ import type {
 } from './types';
 import { apiClient } from '../services/apiClient';
 import { streamApiEvents } from '../services/sseClient';
+import { MAX_DIRECT_ATTACHMENTS, prepareNativeFiles, toAIAttachmentPayloads } from '../services/attachmentService';
+import type { UploadedFile } from '../types';
 
 /**
  * Criador de sites da Froc.IA — mesma tela e mesmo motor do Forja Studio (Gemini):
@@ -59,6 +61,8 @@ function fromMeta(m: ProjectMeta): StudioProject {
 export interface ForjaStudioProps {
   /** Pedido para começar a construir na hora (cria um projeto novo). */
   initialPrompt?: string;
+  /** Arquivos enviados junto com o pedido na conversa. */
+  initialFiles?: UploadedFile[];
   /** Abre um projeto já existente. */
   openProjectId?: string;
   onClose: () => void;
@@ -66,7 +70,7 @@ export interface ForjaStudioProps {
   onProjectSaved?: (info: { id: string; name: string; standaloneHtml: string; productionUrl?: string | null }) => void;
 }
 
-export default function ForjaStudio({ initialPrompt, openProjectId, onClose, onProjectSaved }: ForjaStudioProps) {
+export default function ForjaStudio({ initialPrompt, initialFiles, openProjectId, onClose, onProjectSaved }: ForjaStudioProps) {
   const [projects, setProjects] = useState<StudioProject[]>([]);
   const [loadedIds, setLoadedIds] = useState<Set<string>>(() => new Set());
   const [activeProjectId, setActiveProjectId] = useState<string>(openProjectId || '');
@@ -111,6 +115,8 @@ export default function ForjaStudio({ initialPrompt, openProjectId, onClose, onP
   const [reloadKey, setReloadKey] = useState(0);
 
   const [promptInput, setPromptInput] = useState('');
+  const [attachments, setAttachments] = useState<UploadedFile[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [buildMode, setBuildMode] = useState<BuildMode>('full');
   const [designPreset, setDesignPreset] = useState<DesignPreset>('auto');
   const [isGenerating, setIsGenerating] = useState(false);
@@ -467,11 +473,40 @@ export default function ForjaStudio({ initialPrompt, openProjectId, onClose, onP
     onClose();
   };
 
-  const handleSubmitPrompt = async (overridePrompt?: string) => {
-    const text = (overridePrompt ?? promptInput).trim();
+  const handleAddFiles = async (files: File[]) => {
+    setAttachmentError(null);
+    try {
+      const prepared = await prepareNativeFiles(files);
+      const next = [...attachments, ...prepared];
+      if (next.length > MAX_DIRECT_ATTACHMENTS) throw new Error(`Envie no máximo ${MAX_DIRECT_ATTACHMENTS} arquivos por pedido.`);
+      // Confere tipo e tamanho total agora, e não depois de a pessoa enviar.
+      toAIAttachmentPayloads(next);
+      setAttachments(next);
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : 'Não foi possível anexar este arquivo.');
+    }
+  };
+
+  const handleSubmitPrompt = async (overridePrompt?: string, overrideFiles?: UploadedFile[]) => {
+    const files = overrideFiles ?? (overridePrompt ? [] : attachments);
+    const text = (overridePrompt ?? promptInput).trim() || (files.length ? 'Use os arquivos anexados para construir o site.' : '');
     if (!text || isGenerating || !activeProject) return;
 
-    if (!overridePrompt) setPromptInput('');
+    let attachmentPayloads: ReturnType<typeof toAIAttachmentPayloads>;
+    try {
+      attachmentPayloads = toAIAttachmentPayloads(files);
+    } catch (error) {
+      setAttachments(files);
+      if (overridePrompt) setPromptInput(overridePrompt);
+      setAttachmentError(error instanceof Error ? error.message : 'Não foi possível ler os anexos.');
+      return;
+    }
+
+    if (!overridePrompt) {
+      setPromptInput('');
+      setAttachments([]);
+    }
+    setAttachmentError(null);
     setRuntimeError(null);
     setCompileErrors([]);
     setIsGenerating(true);
@@ -487,9 +522,9 @@ export default function ForjaStudio({ initialPrompt, openProjectId, onClose, onP
     const shouldAutoName =
       activeProject.messages.length === 0 &&
       (activeProject.name === 'Meu Site em Produção' || activeProject.name === 'Novo projeto' || activeProject.name.startsWith('Novo Projeto'));
-    const derivedTitle = text.replace(/^(crie|faça|construa|gere|desenvolva)\s+(um|uma)\s+/i, '').slice(0, 38).trim();
+    const derivedTitle = text.split('\n')[0].replace(/^(crie|faça|construa|gere|desenvolva)\s+(um|uma)\s+/i, '').slice(0, 38).trim();
 
-    const userMsg: ChatMessage = { id: userMsgId, role: 'user', content: text, createdAt: Date.now() };
+    const userMsg: ChatMessage = { id: userMsgId, role: 'user', content: files.length ? `${text}\n\n📎 ${files.map((file) => file.name).join(', ')}` : text, createdAt: Date.now() };
     const assistantMsg: ChatMessage = {
       id: assistantMsgId,
       role: 'assistant',
@@ -622,7 +657,7 @@ export default function ForjaStudio({ initialPrompt, openProjectId, onClose, onP
     try {
       await streamApiEvents(
         '/api/forja/build/stream',
-        { prompt: text, history: historyPayload, currentFiles: filesSnapshot, buildMode, designPreset, idempotencyKey: assistantMsgId },
+        { prompt: text, history: historyPayload, currentFiles: filesSnapshot, buildMode, designPreset, idempotencyKey: assistantMsgId, attachments: attachmentPayloads },
         { signal: controller.signal, onEvent },
       );
       // A conexão acabou sem "pronto" nem "erro" (ex.: limite de tempo do servidor).
@@ -659,7 +694,7 @@ export default function ForjaStudio({ initialPrompt, openProjectId, onClose, onP
     if (startedInitialRef.current || !initialPrompt?.trim() || booting || !activeProject) return;
     if (!loadedIds.has(activeProject.id)) return;
     startedInitialRef.current = true;
-    void handleSubmitPrompt(initialPrompt.trim());
+    void handleSubmitPrompt(initialPrompt.trim(), initialFiles ?? []);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [booting, activeProject?.id, loadedIds, initialPrompt]);
 
@@ -920,7 +955,11 @@ export default function ForjaStudio({ initialPrompt, openProjectId, onClose, onP
             messages={activeProject?.messages ?? []}
             promptInput={promptInput}
             onChangePrompt={setPromptInput}
-            onSubmitPrompt={handleSubmitPrompt}
+            onSubmitPrompt={(override) => void handleSubmitPrompt(override)}
+            attachments={attachments}
+            attachmentError={attachmentError}
+            onAddFiles={(files) => void handleAddFiles(files)}
+            onRemoveAttachment={(id) => { setAttachments((current) => current.filter((file) => file.id !== id)); setAttachmentError(null); }}
             onStopStreaming={handleStopStreaming}
             isGenerating={isGenerating}
             buildMode={buildMode}
