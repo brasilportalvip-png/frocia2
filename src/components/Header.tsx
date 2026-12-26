@@ -351,7 +351,7 @@ export const Header: React.FC<HeaderProps> = ({
         >
           <Cpu className="h-3.5 w-3.5 text-amber-300 shrink-0" />
           <span className="text-[10px] font-bold text-white/90">
-            {selectedModel === 'gemini-3.6-flash' ? 'Gemini Flash' : selectedModel === 'gemini-3.1-pro-preview' ? 'Gemini Pro' : 'Froc.IA Ultra'}
+            {selectedModel === 'gemini-3.6-flash' ? 'Gemini Flash' : 'IA automática'}
           </span>
           <ChevronDown className="h-3 w-3 text-amber-300/70 shrink-0" />
         </button>

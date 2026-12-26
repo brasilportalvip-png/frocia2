@@ -186,7 +186,7 @@ export default function App() {
   // Celular/tablet em pé: um painel por vez (Chat | Prévia | Código).
   const [mobilePane, setMobilePane] = useState<'chat' | 'preview' | 'code'>('chat');
   const [deviceView, setDeviceView] = useState<DeviceView>('desktop');
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-3.6-flash');
+  const [selectedModel, setSelectedModel] = useState<string>('auto');
 
   const [savedSites, setSavedSites] = useState<GeneratedSite[]>([]);
   const [professionalBuildId, setProfessionalBuildId] = useState<string | null>(null);
@@ -254,6 +254,33 @@ const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
     setCurrentConversationId(conversationId);
   };
 
+  // Garante uma conversa no servidor antes de gerar mídia, para a imagem/vídeo ficar gravada nela.
+  const ensureConversationForMedia = async (prompt: string) => {
+    if (currentConversationIdRef.current || !isAuthenticated) return;
+    try {
+      const created = await apiClient<{ conversation: Conversation }>('/api/conversations', {
+        method: 'POST',
+        body: JSON.stringify({ title: prompt.slice(0, 30) || 'Nova Conversa', mode: 'smart' })
+      });
+      if (created?.conversation?.id) {
+        updateCurrentConversationId(created.conversation.id);
+        setConversations((previous) => [created.conversation, ...previous]);
+      }
+    } catch (conversationError) {
+      console.warn('A mídia será gerada sem gravar na conversa:', conversationError);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    void import('./services/mediaGenerationService').then(({ MediaGenerationService }) => {
+      if (!cancelled) MediaGenerationService.setConversationProvider(() => currentConversationIdRef.current);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
 const handleStopGeneration = () => {
   const controller =
     activeRequestControllerRef.current;
@@ -304,6 +331,32 @@ const fetchConversations = async () => {
     }
   };
 
+  // Recarrega do servidor os arquivos de imagem/vídeo das mensagens restauradas.
+  const hydrateStoredMedia = async (messages: ChatMessage[]) => {
+    const pending = messages.filter((m) => m.media?.mediaId && !m.media.url).slice(-12);
+    if (pending.length === 0) return;
+    const { MediaGenerationService } = await import('./services/mediaGenerationService');
+    await Promise.all(
+      pending.map(async (message) => {
+        const media = message.media!;
+        try {
+          const url =
+            media.type === 'image'
+              ? await MediaGenerationService.getStoredImageUrl(media.mediaId!)
+              : await MediaGenerationService.getStoredVideoUrl(media.mediaId!);
+          setChatMessages((current) =>
+            current.map((item) => (item.id === message.id && item.media ? { ...item, media: { ...item.media, url } } : item))
+          );
+        } catch (mediaError) {
+          console.warn('Arquivo de mídia indisponível:', mediaError);
+          setChatMessages((current) =>
+            current.map((item) => (item.id === message.id && item.media ? { ...item, media: { ...item.media, unavailable: true } } : item))
+          );
+        }
+      })
+    );
+  };
+
   const loadMessagesForConversation = async (convId: string): Promise<boolean> => {
     try {
       const res = await apiClient<{
@@ -313,6 +366,7 @@ const fetchConversations = async () => {
           content: string;
           createdAt: string;
           citations?: ChatMessage['citations'];
+          media?: { id: string; type: 'image' | 'video'; prompt: string; creditsSpent?: number } | null;
         }>;
       }>(`/api/conversations/${convId}/messages`);
 
@@ -328,9 +382,21 @@ const fetchConversations = async () => {
             ? m.content.replace('[Registro automático] Pedi', '🗂️ Você pediu')
             : m.content,
           timestamp: new Date(m.createdAt).getTime(),
-          citations: m.citations
+          citations: m.citations,
+          ...(m.media
+            ? {
+                media: {
+                  type: m.media.type,
+                  prompt: m.media.prompt,
+                  status: 'completed' as const,
+                  creditsSpent: m.media.creditsSpent,
+                  mediaId: m.media.id
+                }
+              }
+            : {})
         }));
         setChatMessages(mapped);
+        void hydrateStoredMedia(mapped);
         return true;
       }
       return false;
@@ -1308,6 +1374,7 @@ const handleGeneralChat = async (
   attachments,
   knowledgeBaseIds,
   idempotencyKey: stableExecutionKey,
+  ...(selectedModel !== 'auto' ? { modelOverride: selectedModel } : {}),
   ...(activeProjectContext ? { activeProjectContext } : {}),
   // Projeto da fábrica: o servidor lê a construção real (etapa, arquivos, erros, variáveis).
   ...(activeSite?.professionalBuildId && activeSite.id && !activeSite.id.startsWith('local-')
@@ -2160,6 +2227,7 @@ const handleGeneralChat = async (
 
         void (async () => {
           try {
+            await ensureConversationForMedia(prompt);
             const { MediaGenerationService } =
               await import('./services/mediaGenerationService');
 
@@ -2269,6 +2337,7 @@ const handleGeneralChat = async (
 
         void (async () => {
           try {
+            await ensureConversationForMedia(prompt);
             const { MediaGenerationService } =
               await import('./services/mediaGenerationService');
 

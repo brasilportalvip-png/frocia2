@@ -99,3 +99,5 @@ export async function readMediaBlob(
   }
   return readFromFirestore(path);
 }
+
+export { saveToFirestore as saveMediaBlobToFirestore };

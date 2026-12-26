@@ -24,28 +24,22 @@ afterEach(async () => {
 
 describe('TRAVA-A04: ModelSelectorModal caracterizacao e integridade', () => {
   it('TRAVA-A04: AI_MODELS exporta os modelos esperados com propriedades corretas', () => {
-    expect(AI_MODELS).toHaveLength(3);
+    expect(AI_MODELS).toHaveLength(2);
     expect(AI_MODELS.map(m => m.id)).toEqual([
+      'auto',
       'gemini-3.6-flash',
-      'gemini-3.1-pro-preview',
-      'froc-ia-ultra-omni',
     ]);
 
     const flash = AI_MODELS.find(m => m.id === 'gemini-3.6-flash')!;
     expect(flash.name).toBe('Gemini 3.6 Flash');
-    expect(flash.provider).toBe('Google AI Studio');
-    expect(flash.multiplier).toBe('1x Créditos');
+    expect(flash.provider).toBe('Google');
     expect(flash.speed).toBe('Rápida');
 
-    const pro = AI_MODELS.find(m => m.id === 'gemini-3.1-pro-preview')!;
-    expect(pro.name).toBe('Gemini 3.1 Pro');
-    expect(pro.multiplier).toBe('2x Créditos');
-    expect(pro.speed).toBe('Balanceada');
+    const auto = AI_MODELS.find((m) => m.id === 'auto');
+    expect(auto?.name).toBe('Automático');
 
-    const omni = AI_MODELS.find(m => m.id === 'froc-ia-ultra-omni')!;
-    expect(omni.name).toBe('Froc.IA Ultra Omni');
-    expect(omni.multiplier).toBe('3x Créditos');
-    expect(omni.speed).toBe('Profunda');
+    // Nenhuma opção sem modelo real no servidor.
+    expect(AI_MODELS.map((m) => m.id)).not.toContain('froc-ia-ultra-omni');
   });
 
   it('TRAVA-A04: nao renderiza nada quando isOpen for falso', async () => {
@@ -78,8 +72,8 @@ describe('TRAVA-A04: ModelSelectorModal caracterizacao e integridade', () => {
     expect(container.textContent).toContain('Seletor de Modelos de Inteligência Artificial');
     expect(container.textContent).toContain('Escolha o modelo de IA ideal para sua necessidade');
     expect(container.textContent).toContain('Gemini 3.6 Flash');
-    expect(container.textContent).toContain('Gemini 3.1 Pro');
-    expect(container.textContent).toContain('Froc.IA Ultra Omni');
+    expect(container.textContent).toContain('Automático');
+    expect(container.textContent).toContain('Automático');
     expect(container.textContent).toContain('Ativo');
   });
 
@@ -98,9 +92,9 @@ describe('TRAVA-A04: ModelSelectorModal caracterizacao e integridade', () => {
       );
     });
 
-    // Encontra o item do segundo modelo (Gemini 3.1 Pro)
+    // Encontra o item do segundo modelo (Automático)
     const proHeading = Array.from(container.querySelectorAll('h4')).find(h =>
-      h.textContent?.includes('Gemini 3.1 Pro')
+      h.textContent?.includes('Automático')
     );
     expect(proHeading).toBeDefined();
 
@@ -111,7 +105,7 @@ describe('TRAVA-A04: ModelSelectorModal caracterizacao e integridade', () => {
       proCard.click();
     });
 
-    expect(handleSelectModel).toHaveBeenCalledWith('gemini-3.1-pro-preview');
+    expect(handleSelectModel).toHaveBeenCalledWith('auto');
     expect(handleClose).toHaveBeenCalledTimes(1);
   });
 });
