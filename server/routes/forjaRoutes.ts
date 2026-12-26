@@ -17,10 +17,11 @@ import { GoogleGenAI } from '@google/genai';
 import { FieldValue } from 'firebase-admin/firestore';
 import { requireAuth } from '../middlewares/requireAuth.js';
 import type { AuthenticatedRequest } from '../types.js';
-import { adminDb, getMediaStorageBucket, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
+import { adminDb, isFirebaseAdminConfigured } from '../lib/firebaseAdmin.js';
 import { buildForjaAttachmentParts } from '../forja/attachments.js';
 import { InvalidAIAttachmentError, validateAIAttachments, type ValidatedAIAttachment } from '../validators/aiAttachmentValidators.js';
-import { firebaseImageStore, forgeSiteImages, pendingImages, type ForgeImagesResult } from '../forja/imageForge.js';
+import { readPublicSiteImage, siteImageStore } from '../forja/siteImageStore.js';
+import { forgeSiteImages, pendingImages, type ForgeImagesResult } from '../forja/imageForge.js';
 import { IMAGE_LOCK_PATH, parseSiteManifest, SYSTEM_FILES } from '../forja/siteKit.js';
 import { env } from '../config/env.js';
 import { configuredGeminiFailoverChain } from '../ai/geminiFailoverService.js';
@@ -280,7 +281,7 @@ forjaRouter.post('/build/stream', requireAuth, async (req: AuthenticatedRequest,
       sendEvent('phase', { phase: 'planning', label: `Lendo ${attachments.length} arquivo(s) anexado(s)` });
       const attached = await buildForjaAttachmentParts(attachments, {
         ownerId: uid,
-        openStore: async () => firebaseImageStore(await getMediaStorageBucket()),
+        openStore: async () => siteImageStore(),
       });
       contents[contents.length - 1].parts.unshift(...attached.parts);
       if (attached.withoutLink.length > 0) {
@@ -317,11 +318,10 @@ forjaRouter.post('/build/stream', requireAuth, async (req: AuthenticatedRequest,
       sendEvent('images', { status: 'started', total: pending.length });
       imageJob = (async () => {
         try {
-          const bucket = await getMediaStorageBucket();
           return await forgeSiteImages({
             ai,
             files: snapshot,
-            store: firebaseImageStore(bucket),
+            store: siteImageStore(),
             ownerId: uid,
             onProgress: (done, total) => sendEvent('images', { status: 'progress', done, total }),
           });
@@ -440,6 +440,19 @@ function friendlyGeminiError(message: string) {
   if (/not found|404/i.test(message)) return 'O modelo configurado para o criador não existe. Confira FORJA_MODEL na Vercel.';
   return publicErrorMessage(message ? new Error(message) : null, 'Não foi possível concluir a construção agora (sem créditos cobrados). Tente de novo em instantes.');
 }
+
+// ---------------------------------------------------------------- fotos dos sites publicados
+
+/** Pública de propósito: é a foto que aparece no site da pessoa, para qualquer visitante. */
+forjaRouter.get('/fotos/:id', async (req, res) => {
+  const image = await readPublicSiteImage(req.params.id);
+  if (!image) return sendError(res, 404, 'not_found', 'Foto não encontrada.');
+  res.setHeader('Content-Type', image.mime);
+  res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.send(image.bytes);
+});
 
 // ---------------------------------------------------------------- projetos salvos
 

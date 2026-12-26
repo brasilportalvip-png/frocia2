@@ -7,6 +7,7 @@ import { SafetyService } from '../ai/safetyService.js';
 import { CreditWalletService } from '../services/creditWalletService.js';
 import { adminDb } from '../lib/firebaseAdmin.js';
 import { saveMediaBlob, readMediaBlob } from '../lib/mediaBlobStore.js';
+import { persistMediaConversation, keepVideoFile, parseConversationId } from '../services/mediaPersistence.js';
 import { FeatureFlagService } from '../services/featureFlagService.js';
 
 export const mediaRouter = Router();
@@ -97,6 +98,36 @@ export function videoApiKeys(): Array<{ ref: VideoKeyRef; key: string }> {
   if (media) list.push({ ref: 'media', key: media });
   if (main && main !== media) list.push({ ref: 'main', key: main });
   return list;
+}
+
+/** Vídeo pronto: entra no histórico da conversa e, se veio como link temporário, é guardado. */
+async function finishVideoDelivery(jobId: string, job: any, temporaryUrl: string | null): Promise<void> {
+  const persisted = temporaryUrl
+    ? await keepVideoFile({
+        db: adminDb,
+        userId: job.userId,
+        jobId,
+        providerUrl: temporaryUrl,
+        apiKey: videoKeyFor(job.apiKeyRef),
+      })
+    : true;
+  await persistMediaConversation({
+    db: adminDb,
+    userId: job.userId,
+    tenantId: typeof job.tenantId === 'string' ? job.tenantId : undefined,
+    conversationId: parseConversationId(job.conversationId),
+    prompt: job.prompt,
+    media: {
+      id: jobId,
+      type: 'video',
+      prompt: job.prompt,
+      status: 'completed',
+      aspectRatio: job.aspectRatio,
+      creditsSpent: job.creditsReserved || VIDEO_COSTS.lite,
+      persisted,
+    },
+    createdAt: job.createdAt,
+  });
 }
 
 function videoKeyFor(ref?: string): string {
@@ -275,7 +306,9 @@ mediaRouter.post(
       prompt,
       aspectRatio: requestedAspectRatio = '1:1',
       idempotencyKey,
+      conversationId: requestedConversationId,
     } = req.body || {};
+    const conversationId = parseConversationId(requestedConversationId);
 
     if (
       typeof prompt !== 'string' ||
@@ -445,6 +478,7 @@ mediaRouter.post(
         status: 'completed',
         storageStatus,
         ...(storagePath ? { storagePath } : {}),
+        ...(conversationId ? { conversationId } : {}),
         creditsSpent: IMAGE_COST,
         createdAt,
         updatedAt: createdAt,
@@ -455,6 +489,24 @@ mediaRouter.post(
           .collection('media_generations')
           .doc(docId)
           .set(mediaRecord);
+
+        await persistMediaConversation({
+          db: adminDb,
+          userId: uid,
+          tenantId: req.user!.tenantId,
+          conversationId,
+          prompt: sanitizedPrompt,
+          media: {
+            id: docId,
+            type: 'image',
+            prompt: sanitizedPrompt,
+            status: 'completed',
+            aspectRatio,
+            creditsSpent: IMAGE_COST,
+            persisted: Boolean(storagePath),
+          },
+          createdAt,
+        });
       }
 
       await CreditWalletService.confirmConsumption({
@@ -521,7 +573,9 @@ mediaRouter.post(
       durationSeconds: requestedDuration = 8,
       quality: requestedQuality = 'lite',
       idempotencyKey,
+      conversationId: requestedConversationId,
     } = req.body || {};
+    const conversationId = parseConversationId(requestedConversationId);
 
     if (
       typeof prompt !== 'string' ||
@@ -647,6 +701,8 @@ mediaRouter.post(
         omniBody,
         type: 'video',
         prompt: sanitizedPrompt,
+        ...(conversationId ? { conversationId } : {}),
+        tenantId: req.user!.tenantId || null,
         aspectRatio,
         durationSeconds,
         quality,
@@ -845,6 +901,7 @@ mediaRouter.get(
             completedAt,
             updatedAt: completedAt,
           });
+          await finishVideoDelivery(jobId, job, videoUrl);
           job.status = 'completed';
           job.progress = 100;
           job.videoUrl = videoUrl;
@@ -1000,6 +1057,8 @@ if (operation.error) {
               completedAt,
               updatedAt: completedAt,
             });
+
+          await finishVideoDelivery(jobId, job, videoUri);
 
           job.status = 'completed';
           job.progress = 100;

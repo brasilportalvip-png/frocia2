@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Sparkles, Zap, Cpu, Check, Layers } from 'lucide-react';
+import { Sparkles, Zap, Cpu, Check } from 'lucide-react';
 
 export interface AIModelOption {
   id: string;
@@ -7,45 +7,35 @@ export interface AIModelOption {
   provider: string;
   description: string;
   badge: string;
-  multiplier: string;
   speed: 'Rápida' | 'Balanceada' | 'Profunda';
   recommendedFor: string;
   icon: React.ComponentType<{ className?: string }>;
 }
 
+/** Escolha padrão: o servidor decide o melhor modelo para cada pedido. */
+export const AUTO_MODEL_ID = 'auto';
+
+/** Só entram aqui opções que o servidor executa de verdade. */
 export const AI_MODELS: AIModelOption[] = [
   {
-    id: 'gemini-3.6-flash',
-    name: 'Gemini 3.6 Flash',
-    provider: 'Google AI Studio',
-    description: 'Ultra-rápido, otimizado para respostas em tempo real, prototipagem e chats dinâmicos.',
-    badge: 'Velocidade Máxima',
-    multiplier: '1x Créditos',
-    speed: 'Rápida',
-    recommendedFor: 'Conversas gerais, suporte e geração rápida de código',
-    icon: Zap,
-  },
-  {
-    id: 'gemini-3.1-pro-preview',
-    name: 'Gemini 3.1 Pro',
-    provider: 'Google AI Studio',
-    description: 'Arquitetura avançada de raciocínio, resolução de problemas complexos e engenharia de software.',
-    badge: 'Alta Precisão',
-    multiplier: '2x Créditos',
+    id: AUTO_MODEL_ID,
+    name: 'Automático',
+    provider: 'Froc.IA',
+    description: 'A Froc.IA escolhe o melhor modelo para cada pedido e troca sozinha se um deles falhar.',
+    badge: 'Recomendado',
     speed: 'Balanceada',
-    recommendedFor: 'Projetos full-stack, refatoração e análises profundas',
+    recommendedFor: 'Tudo: conversas, código, pesquisas e sites',
     icon: Sparkles,
   },
   {
-    id: 'froc-ia-ultra-omni',
-    name: 'Froc.IA Ultra Omni',
-    provider: 'Froc.IA Neural Core',
-    description: 'Motor multimodal supremo com capacidade multimodal avançada (Visão, Áudio, Imagem e Código).',
-    badge: 'Froc.IA Flagship',
-    multiplier: '3x Créditos',
-    speed: 'Profunda',
-    recommendedFor: 'Criação audiovisual completa e sistemas autônomos',
-    icon: Layers,
+    id: 'gemini-3.6-flash',
+    name: 'Gemini 3.6 Flash',
+    provider: 'Google',
+    description: 'Usa sempre este modelo nas conversas e nas alterações de site.',
+    badge: 'Fixo',
+    speed: 'Rápida',
+    recommendedFor: 'Quem prefere respostas sempre do mesmo modelo',
+    icon: Zap,
   },
 ];
 
@@ -142,7 +132,7 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
         </div>
 
         <p className="text-xs text-white/60">
-          Escolha o modelo de IA ideal para sua necessidade. Modelos mais avançados consomem múltiplos de créditos mas possuem maior capacidade de raciocínio.
+          Escolha o modelo de IA ideal para sua necessidade. O custo de cada pedido segue a tabela de créditos em Planos.
         </p>
 
         <div className="space-y-3">
@@ -187,9 +177,6 @@ export const ModelSelectorModal: React.FC<ModelSelectorModalProps> = ({
                         </span>
                       )}
                     </h4>
-                    <span className="text-[10px] font-extrabold text-amber-300 px-2 py-0.5 rounded-full bg-amber-400/10 border border-amber-400/20">
-                      {model.multiplier}
-                    </span>
                   </div>
 
                   <p className="text-xs text-white/70 leading-relaxed">{model.description}</p>

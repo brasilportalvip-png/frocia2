@@ -22,34 +22,21 @@ afterEach(async () => {
 
 describe('ModelSelectorModal - Trava de Caracterização', () => {
   it('TRAVA-A05: exporta lista AI_MODELS com modelos esperados e atributos corretos', () => {
-    expect(AI_MODELS).toHaveLength(3);
+    expect(AI_MODELS).toHaveLength(2);
 
     const flash = AI_MODELS.find((m) => m.id === 'gemini-3.6-flash');
     expect(flash).toBeDefined();
     expect(flash?.name).toBe('Gemini 3.6 Flash');
-    expect(flash?.provider).toBe('Google AI Studio');
-    expect(flash?.badge).toBe('Velocidade Máxima');
-    expect(flash?.multiplier).toBe('1x Créditos');
+    expect(flash?.provider).toBe('Google');
+    expect(flash?.badge).toBe('Fixo');
     expect(flash?.speed).toBe('Rápida');
-    expect(flash?.recommendedFor).toBe('Conversas gerais, suporte e geração rápida de código');
+    expect(flash?.recommendedFor).toBe('Quem prefere respostas sempre do mesmo modelo');
 
-    const pro = AI_MODELS.find((m) => m.id === 'gemini-3.1-pro-preview');
-    expect(pro).toBeDefined();
-    expect(pro?.name).toBe('Gemini 3.1 Pro');
-    expect(pro?.provider).toBe('Google AI Studio');
-    expect(pro?.badge).toBe('Alta Precisão');
-    expect(pro?.multiplier).toBe('2x Créditos');
-    expect(pro?.speed).toBe('Balanceada');
-    expect(pro?.recommendedFor).toBe('Projetos full-stack, refatoração e análises profundas');
+    const auto = AI_MODELS.find((m) => m.id === 'auto');
+    expect(auto?.name).toBe('Automático');
 
-    const omni = AI_MODELS.find((m) => m.id === 'froc-ia-ultra-omni');
-    expect(omni).toBeDefined();
-    expect(omni?.name).toBe('Froc.IA Ultra Omni');
-    expect(omni?.provider).toBe('Froc.IA Neural Core');
-    expect(omni?.badge).toBe('Froc.IA Flagship');
-    expect(omni?.multiplier).toBe('3x Créditos');
-    expect(omni?.speed).toBe('Profunda');
-    expect(omni?.recommendedFor).toBe('Criação audiovisual completa e sistemas autônomos');
+    // Nenhuma opção sem modelo real no servidor.
+    expect(AI_MODELS.map((m) => m.id)).not.toContain('froc-ia-ultra-omni');
   });
 
   it('TRAVA-A05: não renderiza conteúdo quando isOpen for falso', async () => {
@@ -102,7 +89,7 @@ describe('ModelSelectorModal - Trava de Caracterização', () => {
         <ModelSelectorModal
           isOpen={true}
           onClose={vi.fn()}
-          selectedModel="gemini-3.1-pro-preview"
+          selectedModel="auto"
           onSelectModel={vi.fn()}
         />
       );
@@ -116,7 +103,7 @@ describe('ModelSelectorModal - Trava de Caracterização', () => {
 
     // Verifica que o modelo selecionado tem o badge Ativo junto ao título
     const proHeading = Array.from(container.querySelectorAll('h4')).find((h) =>
-      h.textContent?.includes('Gemini 3.1 Pro')
+      h.textContent?.includes('Automático')
     );
     expect(proHeading).toBeDefined();
     expect(proHeading?.textContent).toContain('Ativo');
@@ -144,7 +131,7 @@ describe('ModelSelectorModal - Trava de Caracterização', () => {
     });
 
     const omniHeading = Array.from(container.querySelectorAll('h4')).find((h) =>
-      h.textContent?.includes('Froc.IA Ultra Omni')
+      h.textContent?.includes('Automático')
     );
     expect(omniHeading).toBeDefined();
 
@@ -156,7 +143,7 @@ describe('ModelSelectorModal - Trava de Caracterização', () => {
       modelCard.click();
     });
 
-    expect(handleSelect).toHaveBeenCalledWith('froc-ia-ultra-omni');
+    expect(handleSelect).toHaveBeenCalledWith('auto');
     expect(handleClose).toHaveBeenCalledTimes(1);
   });
 
